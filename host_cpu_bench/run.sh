@@ -57,7 +57,7 @@ cmd_run() {
       --device) EXTRA+=(--device "$2"); shift 2;;
       --list) EXTRA+=(--list); shift;;
       -h|--help)
-        echo "usage: ./run.sh run [--scene NAME] [--backend auto|cuda|ascend|cpu] [--device N] [--cpu N] [--iters N] [--out FILE] [--label NAME] [--native] [--busy-pct N] [--fail-if-busy]"
+        echo "usage: ./run.sh run [--scene NAME] [--backend auto|cuda|xpu|ascend|cpu] [--device N] [--cpu N] [--iters N] [--out FILE] [--label NAME] [--native] [--busy-pct N] [--fail-if-busy]"
         exit 0;;
       --) shift; EXTRA+=("$@"); break;;
       *) EXTRA+=("$1"); shift;;

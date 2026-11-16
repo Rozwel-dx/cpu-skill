@@ -18,7 +18,7 @@ static void usage(void) {
         "usage: host-cpu-bench --scene NAME [options]\n"
         "  --scene NAME       preprocess | tokenize | tokenizer_init | dataloader |\n"
         "                     h2d | d2h | launch | pipeline | all\n"
-        "  --backend NAME     cpu | auto | ascend | cuda   (default cpu; device scenes treat cpu as auto)\n"
+        "  --backend NAME     cpu | auto | ascend | cuda | xpu   (default cpu; device scenes treat cpu as auto)\n"
         "  --device N         only this GPU/NPU id (default -1 = first idle card)\n"
         "  --cpu N            bind this physical CPU (default 0, -1 = no bind)\n"
         "  --iters N          timed iterations (default 20)\n"

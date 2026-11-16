@@ -21,11 +21,13 @@
 #define ACL_FLOAT 0
 #define ACL_FORMAT_ND 2
 
-enum { DEV_NONE = 0, DEV_CUDA, DEV_ASCEND };
+enum { DEV_NONE = 0, DEV_CUDA, DEV_ASCEND, DEV_XPU };
+enum { XPU_FLAVOR_NONE = 0, XPU_FLAVOR_KLX = 1, XPU_FLAVOR_INTEL = 2 };
 
 struct cand {
     int kind;
     int id;
+    int flavor;
     double util;
     double mem_used_mb;
     double mem_total_mb;
@@ -43,6 +45,9 @@ static void *g_lib_drv;
 static void *g_lib_acl;
 static void *g_lib_nnop;
 static void *g_lib_opapi;
+static void *g_lib_xpu;
+static int g_xpu_flavor;
+static int g_xpu_h2d = 1, g_xpu_d2h = 2, g_xpu_d2d = 3;
 static void *g_stream;
 static void *g_launch_a, *g_launch_b, *g_launch_c;
 static int g_launch_ready;
@@ -70,6 +75,62 @@ static int (*cudaDeviceSynchronize)(void);
 static int (*cudaStreamCreate)(void **);
 static int (*cudaStreamDestroy)(void *);
 static int (*cudaStreamSynchronize)(void *);
+
+static int (*xpu_set_device)(int);
+static int (*xpu_malloc)(void **, uint64_t, int);
+static int (*xpu_free)(void *);
+static int (*xpu_memcpy)(void *, const void *, uint64_t, int);
+static int (*xpu_wait)(void *);
+static int (*xpu_host_alloc)(void **, uint64_t);
+static int (*xpu_host_free)(void *);
+static int (*xpu_stream_create)(void **);
+static int (*xpu_stream_destroy)(void *);
+
+#define ZE_SUCCESS 0
+#define ZE_INIT_GPU_ONLY 1
+#define ZE_STYPE_CONTEXT_DESC 0xe
+#define ZE_STYPE_QUEUE_DESC 0xf
+#define ZE_STYPE_DEV_MEM_DESC 0x1e
+#define ZE_STYPE_HOST_MEM_DESC 0x1f
+#define ZE_QUEUE_MODE_SYNC 1
+struct ze_ctx_desc {
+    uint32_t stype;
+    uint32_t pad0;
+    const void *pnext;
+    uint32_t flags;
+    uint32_t pad1;
+};
+struct ze_q_desc {
+    uint32_t stype;
+    uint32_t pad0;
+    const void *pnext;
+    uint32_t ordinal;
+    uint32_t index;
+    uint32_t flags;
+    uint32_t mode;
+    uint32_t priority;
+};
+struct ze_mem_desc {
+    uint32_t stype;
+    uint32_t pad0;
+    const void *pnext;
+    uint32_t flags;
+    uint32_t ordinal;
+};
+static int (*zeInit)(int);
+static int (*zeDriverGet)(uint32_t *, void **);
+static int (*zeDeviceGet)(void *, uint32_t *, void **);
+static int (*zeContextCreate)(void *, const void *, void **);
+static int (*zeContextDestroy)(void *);
+static int (*zeCommandListCreateImmediate)(void *, void *, const void *, void **);
+static int (*zeCommandListDestroy)(void *);
+static int (*zeCommandListAppendMemoryCopy)(void *, void *, const void *, size_t,
+                                            void *, uint32_t, void **);
+static int (*zeCommandListHostSynchronize)(void *, uint64_t);
+static int (*zeMemAllocDevice)(void *, const void *, size_t, size_t, void *, void **);
+static int (*zeMemAllocHost)(void *, const void *, size_t, size_t, void **);
+static int (*zeMemFree)(void *, void *);
+static void *g_ze_drv, *g_ze_dev, *g_ze_ctx, *g_ze_list;
 
 static int (*aclInit)(const char *);
 static int (*aclFinalize)(void);
@@ -120,6 +181,8 @@ const char *device_backend_name(void) {
         return "cuda";
     if (g_kind == DEV_ASCEND)
         return "ascend";
+    if (g_kind == DEV_XPU)
+        return "xpu";
     return "none";
 }
 
@@ -271,6 +334,316 @@ static int cuda_probe(struct cand *out, int maxn, int want_id, char *log, size_t
         snprintf(log, logn, "cuda: failed to parse nvidia-smi GPU list");
     else
         snprintf(log, logn, "cuda: %d GPU(s) probed", parsed);
+    return n;
+}
+
+static const char *xpu_smi_bin(void) {
+    if (cmd_exists("xpu-smi"))
+        return "xpu-smi";
+    if (cmd_exists("xpu_smi"))
+        return "xpu_smi";
+    return NULL;
+}
+
+static int is_smi_self(const char *s) {
+    return s && (strcasestr(s, "xpu-smi") || strcasestr(s, "xpu_smi") ||
+                 strcasestr(s, "nvidia-smi"));
+}
+
+static int extract_int_after(const char *s, const char *key, int *out);
+
+static void cand_fill_xpu(struct cand *c, int id, int flavor, double util,
+                          double used, double total, int nprocs) {
+    memset(c, 0, sizeof(*c));
+    c->kind = DEV_XPU;
+    c->id = id;
+    c->flavor = flavor;
+    c->util = util;
+    c->mem_used_mb = used;
+    c->mem_total_mb = total;
+    c->nprocs = nprocs;
+    c->idle = cand_is_idle(c);
+    snprintf(c->note, sizeof(c->note),
+             "xpu dev%d util=%.1f%% mem=%.0f/%.0fMB procs=%d%s",
+             id, util, used, total, nprocs, c->idle ? " idle" : " busy");
+}
+
+static int count_xpu_ps_intel(const char *bin, int id) {
+    char cmd[192], buf[8192];
+    snprintf(cmd, sizeof(cmd), "%s ps -d %d 2>/dev/null", bin, id);
+    if (run_cmd(cmd, buf, sizeof(buf)) != 0 || !buf[0])
+        return 0;
+    int n = 0;
+    const char *p = buf;
+    while (p && *p) {
+        char line[256];
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(line))
+            len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = nl ? nl + 1 : NULL;
+        if (strcasestr(line, "PID") && strcasestr(line, "Command"))
+            continue;
+        if (is_smi_self(line))
+            continue;
+        int pid = 0;
+        if (sscanf(line, " %d", &pid) == 1 && pid > 1)
+            n++;
+    }
+    return n;
+}
+
+static int xpu_probe_intel(const char *bin, struct cand *out, int maxn, int want_id) {
+    char cmd[256], buf[8192];
+    snprintf(cmd, sizeof(cmd), "%s discovery --dump 1,16 2>/dev/null", bin);
+    if (run_cmd(cmd, buf, sizeof(buf)) != 0 || !buf[0])
+        return 0;
+    if (!strcasestr(buf, "Device ID") && strchr(buf, ',') == NULL)
+        return 0;
+
+    int ids[32], nids = 0;
+    double totals[32];
+    const char *p = buf;
+    while (p && *p && nids < 32) {
+        char line[256];
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(line))
+            len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = nl ? nl + 1 : NULL;
+        if (strcasestr(line, "Device ID"))
+            continue;
+        double v[4] = {0};
+        int nv = parse_csv_row(line, v, 2);
+        if (nv < 1 || v[0] < 0)
+            continue;
+        ids[nids] = (int)v[0];
+        totals[nids] = nv >= 2 ? v[1] : -1;
+        nids++;
+    }
+    if (!nids)
+        return 0;
+
+    int n = 0;
+    for (int i = 0; i < nids && n < maxn; i++) {
+        int id = ids[i];
+        if (want_id >= 0 && id != want_id)
+            continue;
+        double util = -1, used = -1;
+        char sbuf[8192];
+        snprintf(cmd, sizeof(cmd), "%s stats -d %d 2>/dev/null", bin, id);
+        if (run_cmd(cmd, sbuf, sizeof(sbuf)) == 0 && sbuf[0]) {
+            int iv = 0;
+            if (extract_int_after(sbuf, "GPU Memory Used", &iv) == 0)
+                used = iv;
+            if (extract_int_after(sbuf, "Average % utilization", &iv) == 0)
+                util = iv;
+            else if (extract_int_after(sbuf, "Compute Engine Util", &iv) == 0)
+                util = iv;
+            else if (extract_int_after(sbuf, "GPU Memory Util", &iv) == 0)
+                util = iv;
+        }
+        if (util < 0 || used < 0) {
+            snprintf(cmd, sizeof(cmd), "%s dump -d %d -m 0,18 -n 1 2>/dev/null", bin, id);
+            if (run_cmd(cmd, sbuf, sizeof(sbuf)) == 0 && sbuf[0]) {
+                const char *lp = sbuf, *last = NULL;
+                while (lp && *lp) {
+                    const char *nl = strchr(lp, '\n');
+                    if (strchr(lp, ',') && lp[0] >= '0' && lp[0] <= '9')
+                        last = lp;
+                    lp = nl ? nl + 1 : NULL;
+                }
+                if (last) {
+                    char line[256];
+                    size_t len = strcspn(last, "\r\n");
+                    if (len >= sizeof(line))
+                        len = sizeof(line) - 1;
+                    memcpy(line, last, len);
+                    line[len] = 0;
+                    char *c1 = strchr(line, ',');
+                    if (c1) {
+                        double v[6] = {0};
+                        if (parse_csv_row(c1 + 1, v, 3) >= 3) {
+                            if (util < 0)
+                                util = v[1];
+                            if (used < 0)
+                                used = v[2];
+                        }
+                    }
+                }
+            }
+        }
+        cand_fill_xpu(&out[n++], id, XPU_FLAVOR_INTEL, util, used, totals[i],
+                      count_xpu_ps_intel(bin, id));
+    }
+    return n;
+}
+
+static int count_xpu_ps_klx(const char *text, int id) {
+    if (!text || !text[0])
+        return 0;
+    if (strcasestr(text, "No running processes"))
+        return 0;
+    int n = 0, in_proc = 0;
+    const char *p = text;
+    while (p && *p) {
+        char line[256];
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(line))
+            len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = nl ? nl + 1 : NULL;
+        if (strcasestr(line, "Processes:")) {
+            in_proc = 1;
+            continue;
+        }
+        if (!in_proc)
+            continue;
+        if (is_smi_self(line))
+            continue;
+        int xid = -1, pid = -1;
+        char a[16], b[16];
+        if (sscanf(line, " | %d %15s %15s %d", &xid, a, b, &pid) == 4 ||
+            sscanf(line, "| %d %15s %15s %d", &xid, a, b, &pid) == 4) {
+            if (xid == id && pid > 1)
+                n++;
+        }
+    }
+    return n;
+}
+
+static int xpu_probe_klx(const char *bin, struct cand *out, int maxn, int want_id) {
+    char cmd[192], mbuf[16384], tbuf[16384];
+    mbuf[0] = tbuf[0] = 0;
+    snprintf(cmd, sizeof(cmd), "%s -m 2>/dev/null", bin);
+    run_cmd(cmd, mbuf, sizeof(mbuf));
+    snprintf(cmd, sizeof(cmd), "%s 2>/dev/null", bin);
+    run_cmd(cmd, tbuf, sizeof(tbuf));
+    if (!mbuf[0] && !tbuf[0])
+        return 0;
+    if (strcasestr(mbuf, "discovery") && strcasestr(mbuf, "Usage"))
+        mbuf[0] = 0;
+
+    int n = 0;
+    if (mbuf[0]) {
+        const char *p = mbuf;
+        while (p && *p && n < maxn) {
+            char line[512];
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            if (len >= sizeof(line))
+                len = sizeof(line) - 1;
+            memcpy(line, p, len);
+            line[len] = 0;
+            p = nl ? nl + 1 : NULL;
+            char *tok[40];
+            int nt = 0;
+            char *s = line;
+            while (*s && nt < 40) {
+                while (*s == ' ' || *s == '\t')
+                    s++;
+                if (!*s)
+                    break;
+                tok[nt++] = s;
+                while (*s && *s != ' ' && *s != '\t')
+                    s++;
+                if (*s) {
+                    *s = 0;
+                    s++;
+                }
+            }
+            /* pci, board_id, ..., mem_used(17), mem_total(18), util(19) */
+            if (nt < 20)
+                continue;
+            char *end = NULL;
+            int id = (int)strtol(tok[1], &end, 10);
+            if (!end || end == tok[1])
+                continue;
+            if (want_id >= 0 && id != want_id)
+                continue;
+            double used = strtod(tok[17], NULL);
+            double total = strtod(tok[18], NULL);
+            double util = strtod(tok[19], NULL);
+            cand_fill_xpu(&out[n++], id, XPU_FLAVOR_KLX, util, used, total,
+                          count_xpu_ps_klx(tbuf, id));
+        }
+    }
+    if (n > 0)
+        return n;
+
+    /* Fallback: nvidia-smi-like two-line table from `xpu-smi`. */
+    const char *p = tbuf;
+    int cur = -1;
+    double used = -1, total = -1, util = -1;
+    while (p && *p && n < maxn) {
+        char line[512];
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(line))
+            len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = nl ? nl + 1 : NULL;
+        int id = -1;
+        if ((sscanf(line, " | %d", &id) == 1 || sscanf(line, "| %d", &id) == 1) &&
+            id >= 0 && strstr(line, ":") && !strcasestr(line, "Processes")) {
+            cur = id;
+            used = total = util = -1;
+            continue;
+        }
+        if (cur < 0)
+            continue;
+        const char *mib = strcasestr(line, "MiB");
+        if (mib) {
+            const char *q = mib;
+            while (q > line && (q[-1] == ' ' || (q[-1] >= '0' && q[-1] <= '9') ||
+                                q[-1] == '.'))
+                q--;
+            used = strtod(q, NULL);
+            const char *slash = strchr(mib, '/');
+            if (slash)
+                total = strtod(slash + 1, NULL);
+        }
+        const char *pct = strrchr(line, '%');
+        if (pct) {
+            const char *q = pct;
+            while (q > line && (q[-1] == ' ' || (q[-1] >= '0' && q[-1] <= '9') ||
+                                q[-1] == '.'))
+                q--;
+            util = strtod(q, NULL);
+        }
+        if (cur >= 0 && (used >= 0 || util >= 0)) {
+            if (want_id < 0 || cur == want_id)
+                cand_fill_xpu(&out[n++], cur, XPU_FLAVOR_KLX, util, used, total,
+                              count_xpu_ps_klx(tbuf, cur));
+            cur = -1;
+        }
+    }
+    return n;
+}
+
+static int xpu_probe(struct cand *out, int maxn, int want_id, char *log, size_t logn) {
+    const char *bin = xpu_smi_bin();
+    if (!bin) {
+        snprintf(log, logn, "xpu: xpu-smi not found");
+        return 0;
+    }
+    int n = xpu_probe_intel(bin, out, maxn, want_id);
+    if (n > 0) {
+        snprintf(log, logn, "xpu: %d GPU(s) from %s discovery", n, bin);
+        return n;
+    }
+    n = xpu_probe_klx(bin, out, maxn, want_id);
+    if (n > 0)
+        snprintf(log, logn, "xpu: %d GPU(s) from %s", n, bin);
+    else
+        snprintf(log, logn, "xpu: %s found but no GPUs parsed", bin);
     return n;
 }
 
@@ -550,29 +923,11 @@ static int cuda_bind_syms(void) {
     return 0;
 }
 
-static void *try_dl_named(const char *soname) {
+static void *try_dl_in(const char *soname, const char **homes, const char **rel) {
     char extra[40][384];
     const char *list[48];
-    int n = 0;
+    int n = 0, ei = 0;
     list[n++] = soname;
-    const char *homes[] = {
-        getenv("ASCEND_HOME_PATH"),
-        getenv("ASCEND_TOOLKIT_HOME"),
-        getenv("ASCEND_TOOLKIT_LATEST_HOME"),
-        getenv("ASCEND_AICPU_PATH"),
-        "/usr/local/Ascend/cann-9.2.0",
-        "/usr/local/Ascend/cann-9.1.0",
-        "/usr/local/Ascend/cann",
-        "/usr/local/Ascend/ascend-toolkit/latest",
-        "/usr/local/Ascend/runtime",
-        NULL};
-    const char *rel[] = {
-        "lib64/%s",
-        "aarch64-linux/lib64/%s",
-        "x86_64-linux/lib64/%s",
-        "fwkacllib/lib64/%s",
-        NULL};
-    int ei = 0;
     for (int h = 0; homes[h]; h++) {
         if (!homes[h] || !homes[h][0])
             continue;
@@ -591,6 +946,281 @@ static void *try_dl_named(const char *soname) {
             return h;
     }
     return NULL;
+}
+
+static void *try_dl_named(const char *soname) {
+    const char *homes[] = {
+        getenv("ASCEND_HOME_PATH"),
+        getenv("ASCEND_TOOLKIT_HOME"),
+        getenv("ASCEND_TOOLKIT_LATEST_HOME"),
+        getenv("ASCEND_AICPU_PATH"),
+        "/usr/local/Ascend/cann-9.2.0",
+        "/usr/local/Ascend/cann-9.1.0",
+        "/usr/local/Ascend/cann",
+        "/usr/local/Ascend/ascend-toolkit/latest",
+        "/usr/local/Ascend/runtime",
+        NULL};
+    const char *rel[] = {
+        "lib64/%s",
+        "aarch64-linux/lib64/%s",
+        "x86_64-linux/lib64/%s",
+        "fwkacllib/lib64/%s",
+        NULL};
+    return try_dl_in(soname, homes, rel);
+}
+
+static void *try_dl_xpu_named(const char *soname) {
+    const char *homes[] = {
+        getenv("XPU_ROOT"),
+        getenv("XPUSDK_ROOT"),
+        getenv("XPU_HOME"),
+        getenv("KLX_ROOT"),
+        "/usr/local/xpu",
+        "/opt/xpu",
+        "/usr/lib64",
+        "/usr/lib",
+        NULL};
+    const char *rel[] = {
+        "so/%s",
+        "lib/%s",
+        "lib64/%s",
+        "%s",
+        NULL};
+    return try_dl_in(soname, homes, rel);
+}
+
+static int xpu_bind_klx(void) {
+    g_lib_xpu = try_dl_xpu_named("libxpurt.so");
+    if (!g_lib_xpu)
+        g_lib_xpu = try_dl_xpu_named("libxpurt.so.1");
+    if (!g_lib_xpu)
+        return -1;
+    xpu_set_device = (void *)sym(g_lib_xpu, "xpu_set_device");
+    xpu_malloc = (void *)sym(g_lib_xpu, "xpu_malloc");
+    xpu_free = (void *)sym(g_lib_xpu, "xpu_free");
+    xpu_memcpy = (void *)sym(g_lib_xpu, "xpu_memcpy");
+    xpu_wait = (void *)sym(g_lib_xpu, "xpu_wait");
+    xpu_host_alloc = (void *)sym(g_lib_xpu, "xpu_host_alloc");
+    if (!xpu_host_alloc)
+        xpu_host_alloc = (void *)sym(g_lib_xpu, "xpu_malloc_host");
+    xpu_host_free = (void *)sym(g_lib_xpu, "xpu_host_free");
+    if (!xpu_host_free)
+        xpu_host_free = (void *)sym(g_lib_xpu, "xpu_free_host");
+    xpu_stream_create = (void *)sym(g_lib_xpu, "xpu_stream_create");
+    xpu_stream_destroy = (void *)sym(g_lib_xpu, "xpu_stream_destroy");
+    if (!xpu_set_device || !xpu_malloc || !xpu_free || !xpu_memcpy)
+        return -1;
+    return 0;
+}
+
+static int xpu_bind_intel(void) {
+    static const char *ze[] = {
+        "libze_loader.so.1", "libze_loader.so", NULL};
+    g_lib_xpu = try_dl(ze);
+    if (!g_lib_xpu)
+        g_lib_xpu = try_dl_xpu_named("libze_loader.so.1");
+    if (!g_lib_xpu)
+        g_lib_xpu = try_dl_xpu_named("libze_loader.so");
+    if (!g_lib_xpu)
+        return -1;
+#define Z(fn) do { fn = (void *)sym(g_lib_xpu, #fn); if (!fn) return -1; } while (0)
+    Z(zeInit);
+    Z(zeDriverGet);
+    Z(zeDeviceGet);
+    Z(zeContextCreate);
+    Z(zeMemAllocDevice);
+    Z(zeMemFree);
+    Z(zeCommandListCreateImmediate);
+    Z(zeCommandListAppendMemoryCopy);
+#undef Z
+    zeContextDestroy = (void *)sym(g_lib_xpu, "zeContextDestroy");
+    zeCommandListDestroy = (void *)sym(g_lib_xpu, "zeCommandListDestroy");
+    zeCommandListHostSynchronize = (void *)sym(g_lib_xpu, "zeCommandListHostSynchronize");
+    zeMemAllocHost = (void *)sym(g_lib_xpu, "zeMemAllocHost");
+    return 0;
+}
+
+static int xpu_do_wait(void) {
+    if (g_xpu_flavor == XPU_FLAVOR_INTEL) {
+        if (zeCommandListHostSynchronize && g_ze_list)
+            return zeCommandListHostSynchronize(g_ze_list, ~(uint64_t)0) == ZE_SUCCESS ? 0 : -1;
+        return 0;
+    }
+    if (xpu_wait)
+        return xpu_wait(g_stream) == 0 ? 0 : -1;
+    return 0;
+}
+
+static int xpu_do_malloc(void **p, size_t n) {
+    if (g_xpu_flavor == XPU_FLAVOR_INTEL) {
+        struct ze_mem_desc desc = {ZE_STYPE_DEV_MEM_DESC, 0, NULL, 0, 0};
+        return zeMemAllocDevice(g_ze_ctx, &desc, n, 1, g_ze_dev, p) == ZE_SUCCESS ? 0 : -1;
+    }
+    if (xpu_malloc && xpu_malloc(p, (uint64_t)n, 0) == 0)
+        return 0;
+    return -1;
+}
+
+static int xpu_do_free(void *p) {
+    if (!p)
+        return 0;
+    if (g_xpu_flavor == XPU_FLAVOR_INTEL)
+        return zeMemFree(g_ze_ctx, p) == ZE_SUCCESS ? 0 : -1;
+    return xpu_free ? (xpu_free(p) == 0 ? 0 : -1) : 0;
+}
+
+static int xpu_do_copy(void *dst, const void *src, size_t n, int kind) {
+    if (g_xpu_flavor == XPU_FLAVOR_INTEL) {
+        if (zeCommandListAppendMemoryCopy(g_ze_list, dst, src, n, NULL, 0, NULL) != ZE_SUCCESS)
+            return -1;
+        return xpu_do_wait();
+    }
+    if (!xpu_memcpy)
+        return -1;
+    if (xpu_memcpy(dst, src, (uint64_t)n, kind) != 0)
+        return -1;
+    return xpu_do_wait();
+}
+
+static int xpu_learn_kinds(void) {
+    if (g_xpu_flavor == XPU_FLAVOR_INTEL) {
+        g_xpu_h2d = g_xpu_d2h = g_xpu_d2d = 0;
+        return 0;
+    }
+    void *d = NULL;
+    if (xpu_do_malloc(&d, sizeof(float)) != 0)
+        return -1;
+    float src = 3.5f;
+    int h2d = -1, d2h = -1;
+    for (int k = 0; k < 4 && h2d < 0; k++) {
+        if (xpu_memcpy(d, &src, sizeof(float), k) != 0)
+            continue;
+        xpu_do_wait();
+        for (int k2 = 0; k2 < 4; k2++) {
+            float dst = 0.f;
+            if (xpu_memcpy(&dst, d, sizeof(float), k2) != 0)
+                continue;
+            xpu_do_wait();
+            if (dst > 3.4f && dst < 3.6f) {
+                h2d = k;
+                d2h = k2;
+                break;
+            }
+        }
+    }
+    int d2d = -1;
+    if (h2d >= 0) {
+        void *d2 = NULL;
+        if (xpu_do_malloc(&d2, sizeof(float)) == 0) {
+            for (int k = 0; k < 4; k++) {
+                if (k == h2d || k == d2h)
+                    continue;
+                float back = 0.f;
+                if (xpu_memcpy(d2, d, sizeof(float), k) != 0)
+                    continue;
+                xpu_do_wait();
+                if (xpu_memcpy(&back, d2, sizeof(float), d2h) == 0) {
+                    xpu_do_wait();
+                    if (back > 3.4f && back < 3.6f) {
+                        d2d = k;
+                        break;
+                    }
+                }
+            }
+            xpu_do_free(d2);
+        }
+    }
+    xpu_do_free(d);
+    if (h2d < 0)
+        return -1;
+    g_xpu_h2d = h2d;
+    g_xpu_d2h = d2h;
+    g_xpu_d2d = d2d >= 0 ? d2d : h2d;
+    return 0;
+}
+
+static int xpu_open_intel(int id, char *err, size_t errn) {
+    if (zeInit(ZE_INIT_GPU_ONLY) != ZE_SUCCESS && zeInit(0) != ZE_SUCCESS) {
+        snprintf(err, errn, "zeInit failed");
+        return -1;
+    }
+    uint32_t ndrv = 0;
+    if (zeDriverGet(&ndrv, NULL) != ZE_SUCCESS || ndrv < 1) {
+        snprintf(err, errn, "zeDriverGet found no driver");
+        return -1;
+    }
+    void *drvs[8] = {0};
+    if (ndrv > 8)
+        ndrv = 8;
+    if (zeDriverGet(&ndrv, drvs) != ZE_SUCCESS) {
+        snprintf(err, errn, "zeDriverGet failed");
+        return -1;
+    }
+    g_ze_drv = drvs[0];
+    uint32_t ndev = 0;
+    if (zeDeviceGet(g_ze_drv, &ndev, NULL) != ZE_SUCCESS || ndev < 1) {
+        snprintf(err, errn, "zeDeviceGet found no GPU");
+        return -1;
+    }
+    void *devs[32] = {0};
+    if (ndev > 32)
+        ndev = 32;
+    if (zeDeviceGet(g_ze_drv, &ndev, devs) != ZE_SUCCESS) {
+        snprintf(err, errn, "zeDeviceGet failed");
+        return -1;
+    }
+    if (id < 0 || (uint32_t)id >= ndev) {
+        snprintf(err, errn, "xpu device %d out of range (have %u)", id, ndev);
+        return -1;
+    }
+    g_ze_dev = devs[id];
+    struct ze_ctx_desc ctxd = {ZE_STYPE_CONTEXT_DESC, 0, NULL, 0, 0};
+    if (zeContextCreate(g_ze_drv, &ctxd, &g_ze_ctx) != ZE_SUCCESS) {
+        snprintf(err, errn, "zeContextCreate failed");
+        return -1;
+    }
+    struct ze_q_desc qd = {ZE_STYPE_QUEUE_DESC, 0, NULL, 0, 0, 0, ZE_QUEUE_MODE_SYNC, 0};
+    if (zeCommandListCreateImmediate(g_ze_ctx, g_ze_dev, &qd, &g_ze_list) != ZE_SUCCESS) {
+        snprintf(err, errn, "zeCommandListCreateImmediate failed");
+        return -1;
+    }
+    g_stream = g_ze_list;
+    return 0;
+}
+
+static int xpu_open(int flavor, int id, char *err, size_t errn) {
+    g_xpu_flavor = flavor;
+    if (flavor == XPU_FLAVOR_INTEL) {
+        if (xpu_bind_intel() != 0) {
+            snprintf(err, errn, "dlopen libze_loader failed");
+            return -1;
+        }
+        if (xpu_open_intel(id, err, errn) != 0)
+            return -1;
+    } else {
+        if (xpu_bind_klx() != 0) {
+            snprintf(err, errn, "dlopen libxpurt.so failed");
+            return -1;
+        }
+        if (xpu_set_device(id) != 0) {
+            snprintf(err, errn, "xpu_set_device(%d) failed", id);
+            return -1;
+        }
+        if (xpu_stream_create && xpu_stream_create(&g_stream) != 0)
+            g_stream = NULL;
+    }
+    if (xpu_learn_kinds() != 0) {
+        snprintf(err, errn, "xpu memcpy kind probe failed");
+        if (flavor == XPU_FLAVOR_INTEL) {
+            if (g_ze_list && zeCommandListDestroy)
+                zeCommandListDestroy(g_ze_list);
+            if (g_ze_ctx && zeContextDestroy)
+                zeContextDestroy(g_ze_ctx);
+            g_ze_list = g_ze_ctx = g_ze_dev = g_ze_drv = NULL;
+        }
+        return -1;
+    }
+    return 0;
 }
 
 static void *try_dl_acl(void) {
@@ -740,6 +1370,8 @@ int device_malloc(void **p, size_t n) {
         return cudaMalloc(p, n) == CUDA_SUCCESS ? 0 : -1;
     if (g_kind == DEV_ASCEND)
         return aclrtMalloc(p, n, ACL_HUGE_FIRST) == ACL_SUCCESS ? 0 : -1;
+    if (g_kind == DEV_XPU)
+        return xpu_do_malloc(p, n);
     return -1;
 }
 
@@ -750,6 +1382,8 @@ int device_free(void *p) {
         return cudaFree(p) == CUDA_SUCCESS ? 0 : -1;
     if (g_kind == DEV_ASCEND)
         return aclrtFree(p) == ACL_SUCCESS ? 0 : -1;
+    if (g_kind == DEV_XPU)
+        return xpu_do_free(p);
     return -1;
 }
 
@@ -769,6 +1403,19 @@ int device_host_alloc(void **p, size_t n, int *pinned) {
             *pinned = 1;
         return 0;
     }
+    if (g_kind == DEV_XPU && g_xpu_flavor == XPU_FLAVOR_INTEL && zeMemAllocHost) {
+        struct ze_mem_desc d = {ZE_STYPE_HOST_MEM_DESC, 0, NULL, 0, 0};
+        if (zeMemAllocHost(g_ze_ctx, &d, n, 1, p) == ZE_SUCCESS) {
+            if (pinned)
+                *pinned = 1;
+            return 0;
+        }
+    }
+    if (g_kind == DEV_XPU && xpu_host_alloc && xpu_host_alloc(p, (uint64_t)n) == 0) {
+        if (pinned)
+            *pinned = 1;
+        return 0;
+    }
     *p = malloc(n);
     return *p ? 0 : -1;
 }
@@ -780,6 +1427,10 @@ void device_host_free(void *p, int pinned) {
         cudaFreeHost(p);
     else if (pinned && g_kind == DEV_ASCEND && aclrtFreeHost)
         aclrtFreeHost(p);
+    else if (pinned && g_kind == DEV_XPU && g_xpu_flavor == XPU_FLAVOR_INTEL && zeMemFree)
+        zeMemFree(g_ze_ctx, p);
+    else if (pinned && g_kind == DEV_XPU && xpu_host_free)
+        xpu_host_free(p);
     else
         free(p);
 }
@@ -789,6 +1440,8 @@ int device_h2d(void *d, const void *h, size_t n) {
         return cudaMemcpy(d, h, n, CUDA_H2D) == CUDA_SUCCESS ? 0 : -1;
     if (g_kind == DEV_ASCEND)
         return aclrtMemcpy(d, n, h, n, ACL_H2D) == ACL_SUCCESS ? 0 : -1;
+    if (g_kind == DEV_XPU)
+        return xpu_do_copy(d, h, n, g_xpu_h2d);
     return -1;
 }
 
@@ -797,6 +1450,8 @@ int device_d2h(void *h, const void *d, size_t n) {
         return cudaMemcpy(h, d, n, CUDA_D2H) == CUDA_SUCCESS ? 0 : -1;
     if (g_kind == DEV_ASCEND)
         return aclrtMemcpy(h, n, d, n, ACL_D2H) == ACL_SUCCESS ? 0 : -1;
+    if (g_kind == DEV_XPU)
+        return xpu_do_copy(h, d, n, g_xpu_d2h);
     return -1;
 }
 
@@ -812,6 +1467,8 @@ int device_sync(void) {
         if (aclrtSynchronizeDevice)
             return aclrtSynchronizeDevice() == ACL_SUCCESS ? 0 : -1;
     }
+    if (g_kind == DEV_XPU)
+        return xpu_do_wait();
     return -1;
 }
 
@@ -841,6 +1498,8 @@ int device_launch_once(void) {
         }
         return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
     }
+    if (g_kind == DEV_XPU)
+        return xpu_do_copy(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), g_xpu_d2d);
     return -1;
 }
 
@@ -852,11 +1511,16 @@ int device_prepare_launch(void) {
         device_malloc(&g_launch_b, bytes) != 0 ||
         device_malloc(&g_launch_c, bytes) != 0)
         return -1;
-    float tmp[LAUNCH_N];
+    float *tmp = NULL;
+    int pin = 0;
+    if (device_host_alloc((void **)&tmp, bytes, &pin) != 0)
+        return -1;
     for (int i = 0; i < LAUNCH_N; i++)
         tmp[i] = (float)(i + 1);
-    if (device_h2d(g_launch_a, tmp, bytes) != 0 ||
-        device_h2d(g_launch_b, tmp, bytes) != 0)
+    int seed = device_h2d(g_launch_a, tmp, bytes) != 0 ||
+               device_h2d(g_launch_b, tmp, bytes) != 0;
+    device_host_free(tmp, pin);
+    if (seed)
         return -1;
     if (g_kind == DEV_CUDA) {
         if (cuda_prepare_launch() != 0)
@@ -864,6 +1528,8 @@ int device_prepare_launch(void) {
     } else if (g_kind == DEV_ASCEND) {
         if (ascend_prepare_launch() != 0)
             return -1;
+    } else if (g_kind == DEV_XPU) {
+        /* Tiny device copy is the in-tree launch; no PTX/aclnn on XPU. */
     } else
         return -1;
     g_launch_ready = 1;
@@ -909,6 +1575,8 @@ static int open_runtime(int kind, int id, char *err, size_t errn) {
             g_stream = NULL;
         return 0;
     }
+    if (kind == DEV_XPU)
+        return xpu_open(g_xpu_flavor, id, err, errn);
     snprintf(err, errn, "unknown device kind");
     return -1;
 }
@@ -932,30 +1600,44 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
     if (err && errn)
         err[0] = 0;
 
-    int want_cuda = 0, want_asc = 0;
+    int want_cuda = 0, want_asc = 0, want_xpu = 0;
     if (!backend || !backend[0] || !strcmp(backend, "cpu") || !strcmp(backend, "auto")) {
         want_cuda = 1;
         want_asc = 1;
-    } else if (!strcmp(backend, "cuda"))
+        want_xpu = 1;
+    } else if (!strcmp(backend, "cuda") || !strcmp(backend, "gpu")) {
         want_cuda = 1;
+        want_xpu = 1;
+    } else if (!strcmp(backend, "xpu"))
+        want_xpu = 1;
     else if (!strcmp(backend, "ascend"))
         want_asc = 1;
     else {
-        snprintf(err, errn, "unknown --backend %s (use cpu|auto|cuda|ascend)", backend);
+        snprintf(err, errn, "unknown --backend %s (use cpu|auto|cuda|xpu|ascend)", backend);
         set_check(err);
         return -1;
     }
 
     struct cand cands[32];
     int nc = 0;
-    char logc[192] = {0}, loga[192] = {0};
+    char logc[192] = {0}, loga[192] = {0}, logx[192] = {0};
     if (want_cuda)
         nc += cuda_probe(cands + nc, 32 - nc, device_id, logc, sizeof(logc));
+    if (want_xpu)
+        nc += xpu_probe(cands + nc, 32 - nc, device_id, logx, sizeof(logx));
     if (want_asc)
         nc += ascend_probe(cands + nc, 32 - nc, device_id, loga, sizeof(loga));
 
     char summary[1600];
-    snprintf(summary, sizeof(summary), "%s%s%s", logc, (logc[0] && loga[0]) ? " | " : "", loga);
+    summary[0] = 0;
+    if (logc[0])
+        snprintf(summary + strlen(summary), sizeof(summary) - strlen(summary), "%s", logc);
+    if (logx[0])
+        snprintf(summary + strlen(summary), sizeof(summary) - strlen(summary),
+                 "%s%s", summary[0] ? " | " : "", logx);
+    if (loga[0])
+        snprintf(summary + strlen(summary), sizeof(summary) - strlen(summary),
+                 "%s%s", summary[0] ? " | " : "", loga);
     append_notes(summary, sizeof(summary), cands, nc);
     set_check(summary);
 
@@ -990,6 +1672,7 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
                  UTIL_IDLE_MAX, MEM_IDLE_FRAC * 100.0, MEM_IDLE_MAX_MB, summary);
         return -1;
     }
+    g_xpu_flavor = pick->flavor;
     if (open_runtime(pick->kind, pick->id, err, errn) != 0) {
         char tmp[512];
         snprintf(tmp, sizeof(tmp), "%s | open failed: %s", summary, err ? err : "");
@@ -1039,10 +1722,21 @@ void device_release(void) {
     } else if (g_kind == DEV_CUDA) {
         if (g_stream && cudaStreamDestroy)
             cudaStreamDestroy(g_stream);
+    } else if (g_kind == DEV_XPU) {
+        if (g_xpu_flavor == XPU_FLAVOR_INTEL) {
+            if (g_ze_list && zeCommandListDestroy)
+                zeCommandListDestroy(g_ze_list);
+            if (g_ze_ctx && zeContextDestroy)
+                zeContextDestroy(g_ze_ctx);
+            g_ze_list = g_ze_ctx = g_ze_dev = g_ze_drv = NULL;
+        } else if (g_stream && xpu_stream_destroy) {
+            xpu_stream_destroy(g_stream);
+        }
     }
     g_stream = NULL;
     g_ready = 0;
     g_launch_ready = 0;
     g_kind = DEV_NONE;
     g_id = -1;
+    g_xpu_flavor = XPU_FLAVOR_NONE;
 }

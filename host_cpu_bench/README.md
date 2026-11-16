@@ -4,8 +4,9 @@
 不测 NPU/GPU GEMM，不把 IPC×频率当成分数。
 
 CPU 场景不占卡：`preprocess`、`tokenize`、`tokenizer_init`、`dataloader`。  
-插卡场景：`h2d` / `d2h` / `launch` / `pipeline`，走真实 `cudaMemcpy` / `aclrtMemcpy` 和下发。  
-**没有空闲卡就报错（退出码 4），不执行这些场景**；不会用 CPU `memcpy` 冒充。空闲 = 计算占用 <5%、没有 compute 进程、已用显存 <1024MB。显存剩余够用但卡上有推理，不算空闲。
+插卡场景：`h2d` / `d2h` / `launch` / `pipeline`，走真实 `cudaMemcpy` / `aclrtMemcpy` / `xpu_memcpy`（或 Level Zero copy）和下发。  
+**没有空闲卡就报错（退出码 4），不执行这些场景**；不会用 CPU `memcpy` 冒充。空闲 = 计算占用 <5%、没有 compute 进程、已用显存 < 容量的 10%。显存剩余够用但卡上有推理，不算空闲。  
+GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑芯 `-m` / Intel `discovery`）。NPU 仍用 `npu-smi`。
 
 入口只有 `./run.sh`。
 
@@ -52,7 +53,7 @@ CPU 场景不占卡：`preprocess`、`tokenize`、`tokenizer_init`、`dataloader
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
 | `--n --c --h --w` | `8 64 128 128` | 工作量。预处理是 NHWC 形状；其它场景有各自解释，见下表。对比时必须一致 |
-| `--backend` | `cpu` | CPU 场景忽略设备。插卡场景把 `cpu`/`auto` 当成自动选 CUDA 或 Ascend；也可显式 `cuda` / `ascend` |
+| `--backend` | `cpu` | CPU 场景忽略设备。插卡场景把 `cpu`/`auto` 当成自动选 CUDA、XPU 或 Ascend；也可显式 `cuda` / `xpu` / `ascend`。`cuda`/`gpu` 会同时看 `nvidia-smi` 和 `xpu-smi` |
 | `--device N` | `-1` | 只用这一张卡，但仍必须空闲。默认挑第一张空闲卡 |
 | `--out FILE` | 无 | 落盘 JSON，给 `report` / `compare` 用 |
 | `--label NAME` | 主机名 | JSON 里的显示名，例如 `w24` / `xeon` |
@@ -120,9 +121,9 @@ CPU 场景不占卡：`preprocess`、`tokenize`、`tokenizer_init`、`dataloader
 
 ### 2.5 `h2d`（kind=copy）
 
-**测什么：** Host→Device 真实拷贝。CUDA 走 `cudaMemcpy`，昇腾走 `aclrtMemcpy`。优先 pinned host 内存；申请不到再退回普通 `malloc`（接近 pin 池不够时的路径）。
+**测什么：** Host→Device 真实拷贝。CUDA 走 `cudaMemcpy`，昇腾走 `aclrtMemcpy`，XPU 走 `xpu_memcpy` 或 Level Zero `zeCommandListAppendMemoryCopy`。优先 pinned host 内存；申请不到再退回普通 `malloc`（接近 pin 池不够时的路径）。
 
-**怎么测：** 默认一块 `n×c×h×w` fp32（约 33.5 MB）拷 `--iters` 次，每次同步。`nvidia-smi` / `npu-smi` 找不到空闲卡则 **退出 4，不拷**。
+**怎么测：** 默认一块 `n×c×h×w` fp32（约 33.5 MB）拷 `--iters` 次，每次同步。`nvidia-smi` / `xpu-smi` / `npu-smi` 找不到空闲卡则 **退出 4，不拷**。
 
 **报什么：** `rate_mbs`（PCIe/DMA 吞吐）、`units_s`（copies/s）。`cpu_util` 往往会低于 1，这是在等拷贝引擎，不要当 CPU 算力。
 
@@ -140,7 +141,7 @@ CPU 场景不占卡：`preprocess`、`tokenize`、`tokenizer_init`、`dataloader
 
 ### 2.7 `launch`（kind=launch）
 
-**测什么：** 同一颗「极小 Add」下发时延。CUDA：内嵌 PTX 单线程 `a+b`；昇腾 CANN 9.1/9.2：`aclnnAddGetWorkspaceSize` + `aclnnAdd`（`libopapi_math.so`）。prepare 里完成第一次 tiling，计时内每次仍走两段式（executor 用完即失效）。
+**测什么：** 同一颗「极小 Add」下发时延。CUDA：内嵌 PTX 单线程 `a+b`；昇腾 CANN 9.1/9.2：`aclnnAddGetWorkspaceSize` + `aclnnAdd`（`libopapi_math.so`）；XPU：设备侧极小 D2D copy（`xpu_memcpy` / Level Zero）。prepare 里完成第一次 tiling，计时内每次仍走两段式（executor 用完即失效）。
 
 **怎么测：** 每个 `--iters` 内下发 64 次再 sync。默认 20×64=1280 次。看 **每次 launch 的墙钟**（`1e6/units_s` 微秒），不要和 GEMM 算力、也不要和 `rate_mbs` 总分混。
 
@@ -228,4 +229,4 @@ CPU 场景不占卡：`preprocess`、`tokenize`、`tokenizer_init`、`dataloader
 3. 新 `.c` 写入 `Makefile` 的 `SRC`。  
 4. 在本 README 补「测什么 / 报什么 / 为什么 HostBound」。
 
-H2D/D2H/launch 按 `backend=auto|ascend|cuda` 调 `aclrtMemcpy`/`cudaMemcpy` 和下发；没有空闲卡就报错退出，不要用 CPU `memcpy` 冒充。
+H2D/D2H/launch 按 `backend=auto|ascend|cuda|xpu` 调 `aclrtMemcpy`/`cudaMemcpy`/`xpu_memcpy` 和下发；没有空闲卡就报错退出，不要用 CPU `memcpy` 冒充。

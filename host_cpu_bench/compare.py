@@ -114,7 +114,7 @@ GLOSSARY = [
         "name": "device_check",
         "role": "gate",
         "meaning": "插卡场景开跑前的空闲卡检查：backend、device_id、util/进程/显存摘要。",
-        "how": "必须有空闲卡才执行 h2d/d2h/launch/pipeline。空闲 = 计算占用<5%、无 compute 进程、已用显存<1024MB。失败退出码 4，不跑这些场景。",
+        "how": "必须有空闲卡才执行 h2d/d2h/launch/pipeline。空闲 = 计算占用<5%、无 compute 进程、已用显存<容量的10%。GPU 用 nvidia-smi 或 xpu-smi，NPU 用 npu-smi。失败退出码 4，不跑这些场景。",
         "not": "显存剩余够用不算空闲。忙卡上的拷贝/下发会偏，本工具直接拒绝。",
     },
 ]

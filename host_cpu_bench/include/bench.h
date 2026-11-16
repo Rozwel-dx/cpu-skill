@@ -7,7 +7,7 @@
 #include "device.h"
 
 struct scene_cfg {
-    const char *backend; /* cpu | auto | ascend | cuda */
+    const char *backend; /* cpu | auto | ascend | cuda | xpu | gpu */
     const char *out_path;
     int n, c, h, w;
     uint64_t iters;

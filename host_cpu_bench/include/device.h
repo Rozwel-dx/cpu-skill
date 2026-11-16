@@ -7,7 +7,7 @@ struct scene;
 
 int scene_uses_device(const struct scene *sc);
 
-/* backend: cpu|auto|cuda|ascend. device_id -1 = first idle card.
+/* backend: cpu|auto|cuda|xpu|gpu|ascend. device_id -1 = first idle card.
  * Returns 0 if an idle card was claimed. On failure fills err and
  * device_check_text(); caller must not run copy/launch/pipeline. */
 int device_acquire(const char *backend, int device_id, char *err, size_t errn);
