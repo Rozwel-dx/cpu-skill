@@ -11,7 +11,7 @@
  * Same C on x86 and ARM; do not enable -ffast-math.
  */
 
-static uint16_t f32_to_f16(float f) {
+uint16_t host_f32_to_f16(float f) {
     uint32_t x;
     memcpy(&x, &f, sizeof(x));
     uint32_t sign = (x >> 16) & 0x8000u;
@@ -24,15 +24,15 @@ static uint16_t f32_to_f16(float f) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
 }
 
-static void nhwc_f32_to_nchw_f16(const float *in, uint16_t *out,
-                                 int n, int h, int w, int c) {
+void host_nhwc_f32_to_nchw_f16(const float *in, uint16_t *out,
+                               int n, int h, int w, int c) {
     for (int ni = 0; ni < n; ni++) {
         for (int ci = 0; ci < c; ci++) {
             for (int hi = 0; hi < h; hi++) {
                 for (int wi = 0; wi < w; wi++) {
                     size_t si = (((size_t)ni * (size_t)h + (size_t)hi) * (size_t)w + (size_t)wi) * (size_t)c + (size_t)ci;
                     size_t di = (((size_t)ni * (size_t)c + (size_t)ci) * (size_t)h + (size_t)hi) * (size_t)w + (size_t)wi;
-                    out[di] = f32_to_f16(in[si]);
+                    out[di] = host_f32_to_f16(in[si]);
                 }
             }
         }
@@ -72,7 +72,7 @@ int scene_preprocess(const struct scene_cfg *cfg, struct scene_result *out) {
     uint64_t checksum = 0;
     uint64_t iters = cfg->iters;
     for (uint64_t t = 0; t < iters; t++) {
-        nhwc_f32_to_nchw_f16(in, dst, n, h, w, c);
+        host_nhwc_f32_to_nchw_f16(in, dst, n, h, w, c);
         checksum += dst[0];
         checksum += dst[elems - 1];
         checksum += (uint64_t)t;

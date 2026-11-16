@@ -4,10 +4,7 @@
 Score uses rate (or 1/seconds) only. IPC / miss / MHz / cpu_util explain
 why a scene is fast or slow; they are not mixed into the 0-100 points.
 
-  python3 compare.py --glossary
-  python3 compare.py w24.json
-  python3 compare.py w24.json xeon.json
-  python3 compare.py --out report.json a.json b.json
+Prefer ./run.sh report|compare|glossary (this file is the implementation).
 """
 from __future__ import annotations
 
@@ -25,23 +22,37 @@ GLOSSARY = [
     {
         "name": "rate_mbs",
         "role": "score",
-        "meaning": "完成速率：固定输入字节数 / 墙钟秒数，单位 MB/s（按 1e6）。",
+        "meaning": "完成速率：bytes_in / 墙钟秒数，单位 MB/s（按 1e6 字节）。",
         "how": "同场景同 shape 下越大越好。打分只用这一项（没有则用 1/seconds）。",
         "not": "不是频率，也不是 IPC×Hz。时间里已经包含快慢，不要再乘主频。",
     },
     {
         "name": "seconds",
         "role": "score",
-        "meaning": "做完固定 iters 的墙钟时间。",
-        "how": "同工作量下越小越好，和 rate_mbs 互为倒数关系。",
+        "meaning": "做完固定 iters 的墙钟时间（CLOCK_MONOTONIC）。",
+        "how": "同工作量下越小越好，和 rate_mbs 互为倒数关系。tokenizer_init 主要看这一项。",
         "not": "不要把不同 iters/shape 的 seconds 直接比。",
     },
     {
         "name": "points",
         "role": "score",
         "meaning": "这次对比里的相对分 = 100 × 本机 rate / 本轮最高 rate。",
-        "how": "100 分是本轮该场景最快的 CPU，不是绝对满分。总分是 CPU 类场景得分的几何平均。",
-        "not": "换一组对比对象，分数会变。",
+        "how": "100 分是本轮该场景最快的 CPU，不是绝对满分。总分是 kind=cpu 且 cpu_util>=0.2 的几何平均。",
+        "not": "换一组对比对象，分数会变。startup/copy/launch 不进总分。",
+    },
+    {
+        "name": "bytes_in",
+        "role": "score",
+        "meaning": "计时窗口里处理的输入字节数（所有 iters 合计）。",
+        "how": "rate_mbs = bytes_in / 1e6 / seconds。两边必须同一份工作量。",
+        "not": "不是 DRAM 峰值带宽，也不是 PCIe 带宽。",
+    },
+    {
+        "name": "units_s / unit_name",
+        "role": "score",
+        "meaning": "业务单位速率：samples/s、tokens/s、batches/s、inits/s。",
+        "how": "和 rate_mbs 同源（同一段墙钟）。看吞吐时用这个更直观。",
+        "not": "不要把 tokens/s 和 samples/s 混成一个数。",
     },
     {
         "name": "cpu_util",
@@ -55,7 +66,7 @@ GLOSSARY = [
         "role": "explain",
         "meaning": "instructions / cycles，每个时钟周期完成多少条指令。",
         "how": "同场景、相近 ISA 下可参考：更高通常表示 stall 更少。跨 x86/ARM 不能当总分。",
-        "not": "没有全局标准值。preprocess 这类 transpose 常见 0.3–0.8；小 GEMM 可以 >1。频率更高时内存型负载 IPC 往往更低。",
+        "not": "没有全局标准值。preprocess 这类 transpose 常见 0.3–0.8；查表型 tokenize 可以更高。频率更高时内存型负载 IPC 往往更低。",
     },
     {
         "name": "miss_rate",
@@ -69,7 +80,7 @@ GLOSSARY = [
         "role": "explain",
         "meaning": "实测频率 = cycles / CPU 时间 / 1e6，不是规格书主频。",
         "how": "对比时若明显低于对方且成绩差，先看有没有降频。",
-        "not": "不要用规格书 GHz 去乘 IPC。",
+        "not": "不要用规格书 GHz 去乘 IPC。访存型负载常常吃不满 turbo。",
     },
     {
         "name": "idle_check.busy_pct",
@@ -84,6 +95,27 @@ GLOSSARY = [
         "meaning": "硬件计数是否采到：ok / multiplexed / unavailable。",
         "how": "unavailable 时仍可按 rate_mbs 打分，只是没有 IPC/miss/mhz。",
         "not": "multiplexed 表示计数器被分时，IPC 精度下降。",
+    },
+    {
+        "name": "kind",
+        "role": "gate",
+        "meaning": "场景类别：cpu / startup / copy / launch / pipeline。",
+        "how": "只有 kind=cpu 进入总分。startup 看 seconds；copy/launch 以后插卡再测。",
+        "not": "不要把预处理 MB/s 和下发 us 合成一个分。",
+    },
+    {
+        "name": "checksum",
+        "role": "gate",
+        "meaning": "防止编译器把循环优化掉的校验和。",
+        "how": "同场景同 shape 两边必须一致，否则工作量变了不能比。",
+        "not": "不是正确性测试套件，只保证两边跑的是同一条路径。",
+    },
+    {
+        "name": "device_check",
+        "role": "gate",
+        "meaning": "插卡场景开跑前的空闲卡检查：backend、device_id、util/进程/显存摘要。",
+        "how": "必须有空闲卡才执行 h2d/d2h/launch/pipeline。空闲 = 计算占用<5%、无 compute 进程、已用显存<1024MB。失败退出码 4，不跑这些场景。",
+        "not": "显存剩余够用不算空闲。忙卡上的拷贝/下发会偏，本工具直接拒绝。",
     },
 ]
 
@@ -222,10 +254,24 @@ def comment_scene(scene: dict) -> list[str]:
         notes.append(
             "preprocess 是访存型（layout+cast），IPC 中低、miss 偏高都正常；只把 rate_mbs 当好坏。"
         )
+    elif kind == "cpu" and name == "tokenize":
+        notes.append(
+            "tokenize 是稳态 BPE（分支+查表），测在线分词吞吐，不是词表加载；IPC 往往高于 preprocess。"
+        )
+    elif kind == "cpu" and name == "dataloader":
+        notes.append(
+            "dataloader 是内存态 decode+pad/collate，不含磁盘。cpu_util 应接近 1；若很低说明实现串了 IO。"
+        )
+    elif kind == "startup":
+        notes.append(
+            "冷启动场景看 seconds，不进入 CPU 总分。不要和稳态 tokenize 的 rate_mbs 混在一起。"
+        )
     elif kind == "copy":
         notes.append("拷贝场景看的是 host↔设备路径；cpu_util 低时应记为互连/驱动，而不是 CPU 弱。")
     elif kind == "launch":
         notes.append("下发场景成绩应看每次 launch 耗时；不要和 GEMM 算力混成一个分。")
+    elif kind == "pipeline":
+        notes.append("流水线是串行墙钟，用来看哪一段占比最大，不是单核算力分。")
     return notes
 
 
@@ -305,6 +351,7 @@ def compare(reports: list[dict]) -> dict:
                 "cpu_points": None if g is None else round(g, 1),
                 "scenes_in_score": len(overall[rep["label"]]),
                 "idle_check": rep.get("idle_check"),
+                "device_check": rep.get("device_check"),
             }
         )
     totals.sort(key=lambda x: (x["cpu_points"] is None, -(x["cpu_points"] or 0)))
@@ -370,6 +417,18 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
             )
         )
     if any((t.get("idle_check") or {}).get("warn") for t in cmp.get("totals") or []):
+        print()
+    for t in cmp.get("totals") or []:
+        dc = t.get("device_check") or {}
+        if not dc:
+            continue
+        print(
+            "  device_check  %s  ok=%s backend=%s device_id=%s"
+            % (t.get("label"), dc.get("ok"), dc.get("backend"), dc.get("device_id"))
+        )
+        if dc.get("detail"):
+            print("           %s" % dc.get("detail"))
+    if any(t.get("device_check") for t in cmp.get("totals") or []):
         print()
     for sc in cmp["scenes"]:
         w = sc["work"]

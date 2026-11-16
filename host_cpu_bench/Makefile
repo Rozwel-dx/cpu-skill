@@ -2,6 +2,7 @@ CC ?= gcc
 CFLAGS ?= -O3 -std=c11 -Wall -Wextra
 CPPFLAGS += -Iinclude
 LDFLAGS ?=
+LDLIBS += -ldl
 # Fair default: no -march=native. Pass MARCH=native to let each CPU use its ISA.
 ifneq ($(MARCH),)
 CFLAGS += -march=$(MARCH)
@@ -13,8 +14,11 @@ SRC = \
 	src/bind.c \
 	src/hostinfo.c \
 	src/registry.c \
+	src/device.c \
 	scenes/preprocess.c \
-	scenes/stubs.c
+	scenes/tokenize.c \
+	scenes/dataloader.c \
+	scenes/device_scenes.c
 
 OBJ = $(SRC:.c=.o)
 BIN = host-cpu-bench
@@ -24,7 +28,7 @@ BIN = host-cpu-bench
 all: $(BIN)
 
 $(BIN): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS) $(LDLIBS)
 
 %.o: %.c include/bench.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<

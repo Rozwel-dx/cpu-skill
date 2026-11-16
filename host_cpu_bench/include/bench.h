@@ -4,14 +4,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "device.h"
+
 struct scene_cfg {
-    const char *backend; /* cpu | ascend | cuda */
+    const char *backend; /* cpu | auto | ascend | cuda */
     const char *out_path;
     int n, c, h, w;
     uint64_t iters;
     uint64_t warmup;
     int verbose;
+    int device_id; /* -1 = first idle card */
 };
+
+uint16_t host_f32_to_f16(float f);
+void host_nhwc_f32_to_nchw_f16(const float *in, uint16_t *out,
+                               int n, int h, int w, int c);
 
 struct scene_result {
     uint64_t iters_done;
@@ -25,7 +32,7 @@ struct scene_result {
 
 struct scene {
     const char *name;
-    const char *kind;  /* cpu | copy | launch | io | pipeline */
+    const char *kind;  /* cpu | startup | copy | launch | pipeline */
     const char *blurb;
     int (*run)(const struct scene_cfg *cfg, struct scene_result *out);
 };
@@ -59,10 +66,12 @@ int pmu_read(struct pmu *p, struct pmu_snap *s);
 void pmu_close(struct pmu *p);
 
 int scene_preprocess(const struct scene_cfg *cfg, struct scene_result *out);
+int scene_tokenize(const struct scene_cfg *cfg, struct scene_result *out);
+int scene_tokenizer_init(const struct scene_cfg *cfg, struct scene_result *out);
+int scene_dataloader(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_launch(const struct scene_cfg *cfg, struct scene_result *out);
-int scene_dataloader(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_pipeline(const struct scene_cfg *cfg, struct scene_result *out);
 
 #endif

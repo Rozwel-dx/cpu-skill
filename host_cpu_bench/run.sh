@@ -25,6 +25,9 @@ usage: ./run.sh <command> [args]
 
 examples:
   ./run.sh run --scene preprocess --cpu 0 --iters 20 --label w24 --out w24.json
+  ./run.sh run --scene tokenize --cpu 0 --iters 20 --label w24 --out tok.json
+  ./run.sh run --scene dataloader --cpu 0 --iters 20 --label w24 --out dl.json
+  ./run.sh run --scene h2d --backend auto --cpu 0 --iters 20 --label w24 --out h2d.json
   ./run.sh report w24.json
   ./run.sh compare w24.json xeon.json
   ./run.sh glossary
@@ -51,9 +54,10 @@ cmd_run() {
       --label) EXTRA+=(--label "$2"); shift 2;;
       --busy-pct) EXTRA+=(--busy-pct "$2"); shift 2;;
       --fail-if-busy) EXTRA+=(--fail-if-busy); shift;;
+      --device) EXTRA+=(--device "$2"); shift 2;;
       --list) EXTRA+=(--list); shift;;
       -h|--help)
-        echo "usage: ./run.sh run [--scene NAME] [--cpu N] [--iters N] [--out FILE] [--label NAME] [--native] [--busy-pct N] [--fail-if-busy]"
+        echo "usage: ./run.sh run [--scene NAME] [--backend auto|cuda|ascend|cpu] [--device N] [--cpu N] [--iters N] [--out FILE] [--label NAME] [--native] [--busy-pct N] [--fail-if-busy]"
         exit 0;;
       --) shift; EXTRA+=("$@"); break;;
       *) EXTRA+=("$1"); shift;;

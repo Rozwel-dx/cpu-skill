@@ -16,8 +16,10 @@ static uint64_t nsec_of(clockid_t id) {
 static void usage(void) {
     fputs(
         "usage: host-cpu-bench --scene NAME [options]\n"
-        "  --scene NAME       preprocess | h2d | d2h | launch | dataloader | pipeline | all\n"
-        "  --backend NAME     cpu | ascend | cuda | auto   (default cpu)\n"
+        "  --scene NAME       preprocess | tokenize | tokenizer_init | dataloader |\n"
+        "                     h2d | d2h | launch | pipeline | all\n"
+        "  --backend NAME     cpu | auto | ascend | cuda   (default cpu; device scenes treat cpu as auto)\n"
+        "  --device N         only this GPU/NPU id (default -1 = first idle card)\n"
         "  --cpu N            bind this physical CPU (default 0, -1 = no bind)\n"
         "  --iters N          timed iterations (default 20)\n"
         "  --warmup N         warmup iterations (default 1)\n"
@@ -29,7 +31,8 @@ static void usage(void) {
         "  --list             print scenes and exit\n"
         "  -v                 verbose\n"
         "\n"
-        "Score is wall seconds / rate. IPC, miss_rate, mhz, cpu_util explain only.\n",
+        "Score is wall seconds / rate. IPC, miss_rate, mhz, cpu_util explain only.\n"
+        "h2d/d2h/launch/pipeline need an idle card; otherwise exit 4 and do not run them.\n",
         stdout);
 }
 
@@ -159,6 +162,18 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
     struct scene_result warm = {0}, timed = {0};
     rec_init(rec, sc, cfg, cpu);
 
+    if (scene_uses_device(sc)) {
+        if (!device_ready()) {
+            rec->skipped = 1;
+            snprintf(rec->skip_reason, sizeof(rec->skip_reason), "%s",
+                     "no idle NPU/GPU");
+            printf("result scene=%s skipped=1 reason=%s\n", sc->name, rec->skip_reason);
+            return 4;
+        }
+        snprintf(rec->backend, sizeof(rec->backend), "%s", device_backend_name());
+        cfg->backend = device_backend_name();
+    }
+
     printf("scene=%s kind=%s backend=%s cpu=%d n=%d c=%d h=%d w=%d iters=%llu warmup=%llu\n",
            sc->name, sc->kind, cfg->backend, cpu, cfg->n, cfg->c, cfg->h, cfg->w,
            (unsigned long long)cfg->iters, (unsigned long long)cfg->warmup);
@@ -281,6 +296,7 @@ int main(int argc, char **argv) {
         .iters = 20,
         .warmup = 1,
         .verbose = 0,
+        .device_id = -1,
     };
     int cpu = 0;
     const char *scene_name = NULL;
@@ -303,7 +319,10 @@ int main(int argc, char **argv) {
                 return 2;
         } else if (!strcmp(argv[i], "--fail-if-busy"))
             fail_if_busy = 1;
-        else if (!strcmp(argv[i], "--cpu") && i + 1 < argc) {
+        else if (!strcmp(argv[i], "--device") && i + 1 < argc) {
+            if (parse_int(argv[++i], &cfg.device_id) != 0)
+                return 2;
+        } else if (!strcmp(argv[i], "--cpu") && i + 1 < argc) {
             if (parse_int(argv[++i], &cpu) != 0)
                 return 2;
         } else if (!strcmp(argv[i], "--iters") && i + 1 < argc) {
@@ -372,6 +391,33 @@ int main(int argc, char **argv) {
     if (!label || !label[0])
         label = host;
 
+    int need_dev = 0;
+    if (!strcmp(scene_name, "all")) {
+        for (int i = 0; ; i++) {
+            const struct scene *sc = scene_at(i);
+            if (!sc)
+                break;
+            if (scene_uses_device(sc))
+                need_dev = 1;
+        }
+    } else {
+        const struct scene *sc = scene_find(scene_name);
+        if (sc && scene_uses_device(sc))
+            need_dev = 1;
+    }
+    int device_rc = 0;
+    if (need_dev) {
+        char derr[768];
+        if (device_acquire(cfg.backend, cfg.device_id, derr, sizeof(derr)) != 0) {
+            fprintf(stderr, "[error] %s\n", derr[0] ? derr : "no idle NPU/GPU");
+            fprintf(stderr,
+                    "[error] h2d/d2h/launch/pipeline not executed. "
+                    "Free a card (util<5%%, no compute process, used mem<1024MB) "
+                    "or omit those scenes.\n");
+            device_rc = 4;
+        }
+    }
+
     struct run_rec recs[16];
     int nrec = 0;
     int rc = 0;
@@ -381,10 +427,10 @@ int main(int argc, char **argv) {
             const struct scene *sc = scene_at(i);
             if (!sc)
                 break;
-            if (run_one(sc, &cfg, cpu, &recs[nrec]) != 0)
-                rc = 1;
-            else
-                nrec++;
+            int r = run_one(sc, &cfg, cpu, &recs[nrec]);
+            nrec++;
+            if (r != 0)
+                rc = r;
         }
     } else {
         const struct scene *sc = scene_find(scene_name);
@@ -394,14 +440,16 @@ int main(int argc, char **argv) {
             return 2;
         }
         rc = run_one(sc, &cfg, cpu, &recs[0]);
-        if (rc == 0)
-            nrec = 1;
+        nrec = 1;
     }
+    if (device_rc && rc == 0)
+        rc = device_rc;
 
     if (out_path && nrec > 0) {
         FILE *fp = fopen(out_path, "w");
         if (!fp) {
             perror(out_path);
+            device_release();
             return 1;
         }
         fprintf(fp, "{\n  \"schema\": \"host_cpu_bench/v1\",\n  \"label\": ");
@@ -412,9 +460,17 @@ int main(int argc, char **argv) {
         json_str(fp, machine);
         fprintf(fp,
                 ",\n  \"idle_check\": {\"cpu\": %d, \"window_s\": 1.0, "
-                "\"busy_pct\": %.3f, \"threshold_pct\": %.3f, \"warn\": %s},\n"
-                "  \"runs\": [\n",
+                "\"busy_pct\": %.3f, \"threshold_pct\": %.3f, \"warn\": %s}",
                 cpu, busy_before, busy_pct_lim, busy_warn ? "true" : "false");
+        if (need_dev || device_check_text()[0]) {
+            fprintf(fp, ",\n  \"device_check\": {\"ok\": %s, \"backend\": ",
+                    device_ready() ? "true" : "false");
+            json_str(fp, device_backend_name());
+            fprintf(fp, ", \"device_id\": %d, \"detail\": ", device_index());
+            json_str(fp, device_check_text());
+            fprintf(fp, "}");
+        }
+        fputs(",\n  \"runs\": [\n", fp);
         for (int i = 0; i < nrec; i++) {
             write_run_json(fp, &recs[i]);
             fputs(i + 1 < nrec ? ",\n" : "\n", fp);
@@ -423,5 +479,6 @@ int main(int argc, char **argv) {
         fclose(fp);
         printf("wrote %s\n", out_path);
     }
+    device_release();
     return rc;
 }
