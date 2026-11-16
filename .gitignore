@@ -1,0 +1,5 @@
+*.o
+host-cpu-bench
+.opencode/node_modules/
+.DS_Store
+Thumbs.db
