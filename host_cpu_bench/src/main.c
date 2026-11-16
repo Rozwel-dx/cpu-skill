@@ -22,6 +22,10 @@ static void usage(void) {
         "  --iters N          timed iterations (default 20)\n"
         "  --warmup N         warmup iterations (default 1)\n"
         "  --n --c --h --w    tensor shape (default 8 64 128 128)\n"
+        "  --out FILE         write JSON report (compare.py input)\n"
+        "  --label NAME       label stored in JSON (default: hostname)\n"
+        "  --busy-pct N       warn if bound CPU is busier than N% before run (default 5)\n"
+        "  --fail-if-busy     exit 3 when the idle check warns\n"
         "  --list             print scenes and exit\n"
         "  -v                 verbose\n"
         "\n"
@@ -46,9 +50,114 @@ static int parse_int(const char *s, int *out) {
     return 0;
 }
 
-static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu) {
+static int parse_double(const char *s, double *out) {
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (!s || !end || *end)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+struct run_rec {
+    char scene[32];
+    char kind[16];
+    char backend[16];
+    char unit_name[16];
+    char pmu[16];
+    char skip_reason[160];
+    int skipped;
+    int bind_cpu;
+    int n, c, h, w;
+    uint64_t iters;
+    uint64_t bytes_in;
+    uint64_t units_done;
+    uint64_t checksum;
+    uint64_t cycles, instructions, misses, refs;
+    double seconds, rate_mbs, units_s, ipc, miss_rate, mhz, cpu_util;
+};
+
+static void json_str(FILE *fp, const char *s) {
+    fputc('"', fp);
+    if (!s)
+        s = "";
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', fp);
+            fputc((char)*p, fp);
+        } else if (*p < 32)
+            fprintf(fp, "\\u%04x", *p);
+        else
+            fputc((char)*p, fp);
+    }
+    fputc('"', fp);
+}
+
+static void write_run_json(FILE *fp, const struct run_rec *r) {
+    fprintf(fp, "    {\n");
+    fprintf(fp, "      \"scene\": "); json_str(fp, r->scene); fprintf(fp, ",\n");
+    fprintf(fp, "      \"kind\": "); json_str(fp, r->kind); fprintf(fp, ",\n");
+    fprintf(fp, "      \"backend\": "); json_str(fp, r->backend); fprintf(fp, ",\n");
+    fprintf(fp, "      \"skipped\": %s,\n", r->skipped ? "true" : "false");
+    if (r->skipped) {
+        fprintf(fp, "      \"skip_reason\": "); json_str(fp, r->skip_reason); fprintf(fp, ",\n");
+    }
+    fprintf(fp,
+            "      \"bind_cpu\": %d,\n"
+            "      \"n\": %d, \"c\": %d, \"h\": %d, \"w\": %d,\n"
+            "      \"iters\": %llu,\n"
+            "      \"seconds\": %.6f,\n"
+            "      \"rate_mbs\": %.3f,\n"
+            "      \"units_s\": %.3f,\n"
+            "      \"unit_name\": ",
+            r->bind_cpu, r->n, r->c, r->h, r->w,
+            (unsigned long long)r->iters, r->seconds, r->rate_mbs, r->units_s);
+    json_str(fp, r->unit_name);
+    fprintf(fp,
+            ",\n"
+            "      \"ipc\": %.3f,\n"
+            "      \"miss_rate\": %.4f,\n"
+            "      \"mhz\": %.1f,\n"
+            "      \"cpu_util\": %.3f,\n"
+            "      \"pmu\": ",
+            r->ipc, r->miss_rate, r->mhz, r->cpu_util);
+    json_str(fp, r->pmu);
+    fprintf(fp,
+            ",\n"
+            "      \"cycles\": %llu,\n"
+            "      \"instructions\": %llu,\n"
+            "      \"misses\": %llu,\n"
+            "      \"refs\": %llu,\n"
+            "      \"bytes_in\": %llu,\n"
+            "      \"units_done\": %llu,\n"
+            "      \"checksum\": %llu\n"
+            "    }",
+            (unsigned long long)r->cycles,
+            (unsigned long long)r->instructions,
+            (unsigned long long)r->misses,
+            (unsigned long long)r->refs,
+            (unsigned long long)r->bytes_in,
+            (unsigned long long)r->units_done,
+            (unsigned long long)r->checksum);
+}
+
+static void rec_init(struct run_rec *rec, const struct scene *sc, const struct scene_cfg *cfg, int cpu) {
+    memset(rec, 0, sizeof(*rec));
+    snprintf(rec->scene, sizeof(rec->scene), "%s", sc->name);
+    snprintf(rec->kind, sizeof(rec->kind), "%s", sc->kind);
+    snprintf(rec->backend, sizeof(rec->backend), "%s", cfg->backend ? cfg->backend : "cpu");
+    rec->bind_cpu = cpu;
+    rec->n = cfg->n;
+    rec->c = cfg->c;
+    rec->h = cfg->h;
+    rec->w = cfg->w;
+    rec->iters = cfg->iters;
+}
+
+static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struct run_rec *rec) {
     struct scene_cfg warm_cfg = *cfg;
     struct scene_result warm = {0}, timed = {0};
+    rec_init(rec, sc, cfg, cpu);
 
     printf("scene=%s kind=%s backend=%s cpu=%d n=%d c=%d h=%d w=%d iters=%llu warmup=%llu\n",
            sc->name, sc->kind, cfg->backend, cpu, cfg->n, cfg->c, cfg->h, cfg->w,
@@ -61,8 +170,10 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu) {
             return 1;
         }
         if (warm.skipped) {
-            printf("result scene=%s skipped=1 reason=%s\n", sc->name,
-                   warm.skip_reason ? warm.skip_reason : "unknown");
+            rec->skipped = 1;
+            snprintf(rec->skip_reason, sizeof(rec->skip_reason), "%s",
+                     warm.skip_reason ? warm.skip_reason : "unknown");
+            printf("result scene=%s skipped=1 reason=%s\n", sc->name, rec->skip_reason);
             return 0;
         }
     }
@@ -89,8 +200,10 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu) {
         return 1;
     }
     if (timed.skipped) {
-        printf("result scene=%s skipped=1 reason=%s\n", sc->name,
-               timed.skip_reason ? timed.skip_reason : "unknown");
+        rec->skipped = 1;
+        snprintf(rec->skip_reason, sizeof(rec->skip_reason), "%s",
+                 timed.skip_reason ? timed.skip_reason : "unknown");
+        printf("result scene=%s skipped=1 reason=%s\n", sc->name, rec->skip_reason);
         pmu_close(pmu);
         return 0;
     }
@@ -138,6 +251,23 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu) {
         "ipc/miss_rate/mhz/cpu_util are explain-only\n");
     if (cpu_util < 0.2)
         printf("hint: cpu_util < 0.2 — likely waiting on device/IO, not a CPU-compute score\n");
+
+    snprintf(rec->unit_name, sizeof(rec->unit_name), "%s", timed.unit_name ? timed.unit_name : "units");
+    snprintf(rec->pmu, sizeof(rec->pmu), "%s", pmu_st);
+    rec->bytes_in = timed.bytes_in;
+    rec->units_done = timed.units_done;
+    rec->checksum = timed.checksum;
+    rec->cycles = snap.cycles;
+    rec->instructions = snap.instructions;
+    rec->misses = snap.misses;
+    rec->refs = snap.refs;
+    rec->seconds = seconds;
+    rec->rate_mbs = mbs;
+    rec->units_s = units_s;
+    rec->ipc = ipc;
+    rec->miss_rate = miss_rate;
+    rec->mhz = mhz;
+    rec->cpu_util = cpu_util;
     return 0;
 }
 
@@ -154,12 +284,25 @@ int main(int argc, char **argv) {
     };
     int cpu = 0;
     const char *scene_name = NULL;
+    const char *out_path = NULL;
+    const char *label = NULL;
+    double busy_pct_lim = 5.0;
+    int fail_if_busy = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--scene") && i + 1 < argc)
             scene_name = argv[++i];
         else if (!strcmp(argv[i], "--backend") && i + 1 < argc)
             cfg.backend = argv[++i];
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc)
+            out_path = argv[++i];
+        else if (!strcmp(argv[i], "--label") && i + 1 < argc)
+            label = argv[++i];
+        else if (!strcmp(argv[i], "--busy-pct") && i + 1 < argc) {
+            if (parse_double(argv[++i], &busy_pct_lim) != 0)
+                return 2;
+        } else if (!strcmp(argv[i], "--fail-if-busy"))
+            fail_if_busy = 1;
         else if (!strcmp(argv[i], "--cpu") && i + 1 < argc) {
             if (parse_int(argv[++i], &cpu) != 0)
                 return 2;
@@ -205,23 +348,80 @@ int main(int argc, char **argv) {
     if (bind_cpu(cpu) != 0)
         return 1;
 
+    double busy_before = sample_cpu_busy_pct(cpu, 1.0);
+    int busy_warn = 0;
+    if (busy_before < 0) {
+        fprintf(stderr, "[warn] could not sample /proc/stat for cpu %d\n", cpu);
+    } else {
+        printf("idle_check cpu=%d busy_pct=%.2f threshold=%.2f\n", cpu, busy_before, busy_pct_lim);
+        if (busy_before > busy_pct_lim) {
+            busy_warn = 1;
+            fprintf(stderr,
+                    "[warn] cpu %d is already %.2f%% busy (threshold %.2f%%). "
+                    "Other tasks on this core can skew rate_mbs and IPC. "
+                    "Pick an idle core, or pass --busy-pct N / --fail-if-busy. "
+                    "Default is 5%% because 1%% often trips on ksoftirqd/timers.\n",
+                    cpu, busy_before, busy_pct_lim);
+            if (fail_if_busy)
+                return 3;
+        }
+    }
+
+    char host[128] = {0}, machine[64] = {0};
+    hostinfo_ident(host, sizeof(host), machine, sizeof(machine));
+    if (!label || !label[0])
+        label = host;
+
+    struct run_rec recs[16];
+    int nrec = 0;
+    int rc = 0;
+
     if (!strcmp(scene_name, "all")) {
-        int rc = 0;
-        for (int i = 0;; i++) {
+        for (int i = 0; nrec < 16; i++) {
             const struct scene *sc = scene_at(i);
             if (!sc)
                 break;
-            if (run_one(sc, &cfg, cpu) != 0)
+            if (run_one(sc, &cfg, cpu, &recs[nrec]) != 0)
                 rc = 1;
+            else
+                nrec++;
         }
-        return rc;
+    } else {
+        const struct scene *sc = scene_find(scene_name);
+        if (!sc) {
+            fprintf(stderr, "unknown scene: %s\n", scene_name);
+            scene_list();
+            return 2;
+        }
+        rc = run_one(sc, &cfg, cpu, &recs[0]);
+        if (rc == 0)
+            nrec = 1;
     }
 
-    const struct scene *sc = scene_find(scene_name);
-    if (!sc) {
-        fprintf(stderr, "unknown scene: %s\n", scene_name);
-        scene_list();
-        return 2;
+    if (out_path && nrec > 0) {
+        FILE *fp = fopen(out_path, "w");
+        if (!fp) {
+            perror(out_path);
+            return 1;
+        }
+        fprintf(fp, "{\n  \"schema\": \"host_cpu_bench/v1\",\n  \"label\": ");
+        json_str(fp, label);
+        fprintf(fp, ",\n  \"host\": ");
+        json_str(fp, host);
+        fprintf(fp, ",\n  \"machine\": ");
+        json_str(fp, machine);
+        fprintf(fp,
+                ",\n  \"idle_check\": {\"cpu\": %d, \"window_s\": 1.0, "
+                "\"busy_pct\": %.3f, \"threshold_pct\": %.3f, \"warn\": %s},\n"
+                "  \"runs\": [\n",
+                cpu, busy_before, busy_pct_lim, busy_warn ? "true" : "false");
+        for (int i = 0; i < nrec; i++) {
+            write_run_json(fp, &recs[i]);
+            fputs(i + 1 < nrec ? ",\n" : "\n", fp);
+        }
+        fputs("  ]\n}\n", fp);
+        fclose(fp);
+        printf("wrote %s\n", out_path);
     }
-    return run_one(sc, &cfg, cpu);
+    return rc;
 }

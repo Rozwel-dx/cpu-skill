@@ -38,6 +38,16 @@ static void print_cpu_model(void) {
     fclose(f);
 }
 
+void hostinfo_ident(char *host, size_t host_n, char *machine, size_t machine_n) {
+    struct utsname u;
+    memset(&u, 0, sizeof(u));
+    uname(&u);
+    if (host && host_n)
+        snprintf(host, host_n, "%s", u.nodename);
+    if (machine && machine_n)
+        snprintf(machine, machine_n, "%s", u.machine);
+}
+
 void hostinfo_print(void) {
     struct utsname u;
     uname(&u);

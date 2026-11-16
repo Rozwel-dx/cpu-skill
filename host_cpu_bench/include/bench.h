@@ -1,11 +1,12 @@
 #ifndef HOST_CPU_BENCH_H
 #define HOST_CPU_BENCH_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct scene_cfg {
     const char *backend; /* cpu | ascend | cuda */
-    const char *out_path; /* unused for now; reserved */
+    const char *out_path;
     int n, c, h, w;
     uint64_t iters;
     uint64_t warmup;
@@ -34,7 +35,10 @@ const struct scene *scene_at(int i);
 void scene_list(void);
 
 int bind_cpu(int cpu);
+/* busy = user+nice+system+irq+softirq+steal. Returns -1 on failure. */
+double sample_cpu_busy_pct(int cpu, double window_s);
 void hostinfo_print(void);
+void hostinfo_ident(char *host, size_t host_n, char *machine, size_t machine_n);
 
 struct pmu_snap {
     uint64_t cycles;
