@@ -124,7 +124,7 @@ int scene_launch(const struct scene_cfg *cfg, struct scene_result *out) {
     if (need_device(out) != 0)
         return 0;
     if (device_prepare_launch() != 0)
-        return fail_skip(out, "launch prepare failed (PTX JIT or aclop Add)");
+        return fail_skip(out, "launch prepare failed (PTX JIT or aclnnAdd)");
 
     uint64_t checksum = 0;
     uint64_t iters = cfg->iters;
@@ -158,7 +158,7 @@ int scene_pipeline(const struct scene_cfg *cfg, struct scene_result *out) {
     if (n < 1 || c < 1 || h < 1 || w < 1)
         return fail_skip(out, "invalid shape");
     if (device_prepare_launch() != 0)
-        return fail_skip(out, "launch prepare failed (PTX JIT or aclop Add)");
+        return fail_skip(out, "launch prepare failed (PTX JIT or aclnnAdd)");
 
     size_t elems = (size_t)n * (size_t)c * (size_t)h * (size_t)w;
     size_t bin = elems * sizeof(float);

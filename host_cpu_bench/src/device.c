@@ -8,6 +8,7 @@
 
 #define UTIL_IDLE_MAX 5.0
 #define MEM_IDLE_MAX_MB 1024.0
+#define MEM_IDLE_FRAC 0.10
 #define LAUNCH_N 8
 
 #define CUDA_SUCCESS 0
@@ -19,8 +20,6 @@
 #define ACL_HUGE_FIRST 0
 #define ACL_FLOAT 0
 #define ACL_FORMAT_ND 2
-#define ACL_ENGINE_SYS 0
-#define ACL_COMPILE_SYS 1
 
 enum { DEV_NONE = 0, DEV_CUDA, DEV_ASCEND };
 
@@ -42,6 +41,8 @@ static int g_ready;
 static void *g_lib_rt;
 static void *g_lib_drv;
 static void *g_lib_acl;
+static void *g_lib_nnop;
+static void *g_lib_opapi;
 static void *g_stream;
 static void *g_launch_a, *g_launch_b, *g_launch_c;
 static int g_launch_ready;
@@ -84,17 +85,28 @@ static int (*aclrtCreateStream)(void **);
 static int (*aclrtDestroyStream)(void *);
 static int (*aclrtSynchronizeStream)(void *);
 static int (*aclrtSynchronizeDevice)(void);
-static void *(*aclCreateTensorDesc)(int, int, const int64_t *, int);
-static void (*aclDestroyTensorDesc)(const void *);
-static void *(*aclCreateDataBuffer)(void *, size_t);
-static int (*aclDestroyDataBuffer)(const void *);
-static int (*aclopCompileAndExecute)(
-    const char *, int, const void **inputDesc, const void **inputs,
-    int, const void **outputDesc, void **outputs, const void *attr,
-    int engine, int compile, const char *opPath, void *stream);
+static void *(*aclCreateTensor)(const int64_t *, uint64_t, int, const int64_t *,
+                               int64_t, int, const int64_t *, uint64_t, void *);
+static int (*aclDestroyTensor)(const void *);
+static void *(*aclCreateScalar)(void *, int);
+static int (*aclDestroyScalar)(const void *);
+static int (*aclnnAddGetWorkspaceSize)(const void *, const void *, const void *,
+                                       void *, uint64_t *, void **);
+static int (*aclnnAdd)(void *, uint64_t, void *, void *);
 
-static void *g_acl_desc;
-static void *g_acl_db0, *g_acl_db1, *g_acl_db2;
+static void *g_t_self, *g_t_other, *g_t_out, *g_alpha;
+static void *g_workspace;
+static uint64_t g_ws_cap;
+
+static int cand_is_idle(const struct cand *c) {
+    if (!c || c->util < 0 || c->util >= UTIL_IDLE_MAX || c->nprocs > 0)
+        return 0;
+    if (c->mem_used_mb < 0)
+        return 1;
+    if (c->mem_total_mb > 0)
+        return (c->mem_used_mb / c->mem_total_mb) < MEM_IDLE_FRAC;
+    return c->mem_used_mb < MEM_IDLE_MAX_MB;
+}
 
 static void set_check(const char *s) {
     snprintf(g_check, sizeof(g_check), "%s", s ? s : "");
@@ -249,9 +261,7 @@ static int cuda_probe(struct cand *out, int maxn, int want_id, char *log, size_t
         c->mem_used_mb = v[2];
         c->mem_total_mb = v[3];
         c->nprocs = count_procs_for_uuid(apps, uuid);
-        c->idle = (c->util >= 0 && c->util < UTIL_IDLE_MAX &&
-                   c->nprocs == 0 &&
-                   (c->mem_used_mb < 0 || c->mem_used_mb < MEM_IDLE_MAX_MB));
+        c->idle = cand_is_idle(c);
         snprintf(c->note, sizeof(c->note),
                  "cuda dev%d util=%.1f%% mem=%.0f/%.0fMB procs=%d%s",
                  id, c->util, c->mem_used_mb, c->mem_total_mb, c->nprocs,
@@ -277,6 +287,103 @@ static int extract_int_after(const char *s, const char *key, int *out) {
         return -1;
     *out = (int)v;
     return 0;
+}
+
+static int parse_npu_id_from_line(const char *line, const char *key) {
+    const char *p = strcasestr(line, key);
+    if (!p)
+        return -1;
+    p += strlen(key);
+    while (*p && (*p < '0' || *p > '9'))
+        p++;
+    if (!*p)
+        return -1;
+    return (int)strtol(p, NULL, 10);
+}
+
+static int ascend_probe_info_table(struct cand *out, int maxn, int want_id) {
+    char buf[32768];
+    if (run_cmd("npu-smi info 2>/dev/null", buf, sizeof(buf)) != 0 || !buf[0])
+        return 0;
+    if (strcasestr(buf, "initialized failed") || strcasestr(buf, "device is used"))
+        return 0;
+
+    struct cand tmp[32];
+    memset(tmp, 0, sizeof(tmp));
+    int nfound = 0, cur = -1;
+    const char *p = buf;
+    while (p && *p) {
+        char line[512];
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(line))
+            len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = nl ? nl + 1 : NULL;
+
+        if (strstr(line, "910") && !strstr(line, "0000:")) {
+            int id = -1;
+            if (sscanf(line, " | %d", &id) == 1 || sscanf(line, "| %d", &id) == 1) {
+                cur = id;
+                if (cur >= 0 && cur < 32) {
+                    tmp[cur].kind = DEV_ASCEND;
+                    tmp[cur].id = cur;
+                    tmp[cur].util = -1;
+                    tmp[cur].mem_used_mb = -1;
+                    tmp[cur].mem_total_mb = -1;
+                    if (cur + 1 > nfound)
+                        nfound = cur + 1;
+                }
+            }
+            continue;
+        }
+        if (cur >= 0 && cur < 32 && strstr(line, "0000:")) {
+            const char *bar = strchr(strstr(line, "0000:"), '|');
+            if (bar) {
+                double aicore = -1;
+                int m1 = -1, m2 = -1, h1 = -1, h2 = -1;
+                if (sscanf(bar + 1, " %lf %d / %d %d / %d", &aicore, &m1, &m2, &h1, &h2) >= 1) {
+                    tmp[cur].util = aicore;
+                    if (h1 >= 0)
+                        tmp[cur].mem_used_mb = h1;
+                    if (h2 > 0)
+                        tmp[cur].mem_total_mb = h2;
+                }
+            }
+            continue;
+        }
+        if (strcasestr(line, "No running processes found in NPU")) {
+            int id = parse_npu_id_from_line(line, "NPU");
+            if (id >= 0 && id < 32)
+                tmp[id].nprocs = 0;
+            continue;
+        }
+        /* process row: | <npu> <chip> | <pid> | name | */
+        {
+            int npu = -1, chip = -1, pid = -1;
+            if (sscanf(line, " | %d %d | %d", &npu, &chip, &pid) == 3 ||
+                sscanf(line, "| %d %d | %d", &npu, &chip, &pid) == 3) {
+                if (npu >= 0 && npu < 32 && pid > 0)
+                    tmp[npu].nprocs++;
+            }
+        }
+    }
+
+    int n = 0;
+    for (int i = 0; i < nfound && n < maxn; i++) {
+        if (!tmp[i].kind)
+            continue;
+        if (want_id >= 0 && i != want_id)
+            continue;
+        tmp[i].idle = cand_is_idle(&tmp[i]);
+        snprintf(tmp[i].note, sizeof(tmp[i].note),
+                 "ascend npu%d util=%.1f%% mem=%.0f/%.0fMB procs=%d%s",
+                 tmp[i].id, tmp[i].util, tmp[i].mem_used_mb, tmp[i].mem_total_mb, tmp[i].nprocs,
+                 tmp[i].idle ? " idle" : " busy");
+        out[n++] = tmp[i];
+    }
+    return n;
 }
 
 static int npu_count(void) {
@@ -373,9 +480,7 @@ static int npu_probe_one(int id, struct cand *c) {
             p = nl ? nl + 1 : NULL;
         }
     }
-    int util_ok = (c->util >= 0 && c->util < UTIL_IDLE_MAX);
-    int mem_ok = (c->mem_used_mb < 0) ? util_ok : (c->mem_used_mb < MEM_IDLE_MAX_MB);
-    c->idle = util_ok && c->nprocs == 0 && mem_ok;
+    c->idle = cand_is_idle(c);
     snprintf(c->note, sizeof(c->note),
              "ascend npu%d util=%.1f%% mem=%.0f/%.0fMB procs=%d%s",
              id, c->util, c->mem_used_mb, c->mem_total_mb, c->nprocs,
@@ -388,19 +493,24 @@ static int ascend_probe(struct cand *out, int maxn, int want_id, char *log, size
         snprintf(log, logn, "ascend: npu-smi not found, cannot verify idle NPU");
         return 0;
     }
+    int n = ascend_probe_info_table(out, maxn, want_id);
+    if (n > 0) {
+        snprintf(log, logn, "ascend: %d NPU(s) from npu-smi info", n);
+        return n;
+    }
     int ndev = npu_count();
     if (ndev < 1) {
         snprintf(log, logn, "ascend: npu-smi found no NPU");
         return 0;
     }
-    int n = 0;
+    n = 0;
     for (int i = 0; i < ndev && n < maxn; i++) {
         if (want_id >= 0 && i != want_id)
             continue;
         npu_probe_one(i, &out[n]);
         n++;
     }
-    snprintf(log, logn, "ascend: %d NPU(s) probed", ndev);
+    snprintf(log, logn, "ascend: %d NPU(s) probed (per-device)", ndev);
     return n;
 }
 
@@ -440,13 +550,55 @@ static int cuda_bind_syms(void) {
     return 0;
 }
 
-static int ascend_bind_syms(void) {
-    static const char *acl[] = {
-        "libascendcl.so",
-        "/usr/local/Ascend/ascend-toolkit/latest/lib64/libascendcl.so",
-        "/usr/local/Ascend/runtime/lib64/libascendcl.so",
+static void *try_dl_named(const char *soname) {
+    char extra[40][384];
+    const char *list[48];
+    int n = 0;
+    list[n++] = soname;
+    const char *homes[] = {
+        getenv("ASCEND_HOME_PATH"),
+        getenv("ASCEND_TOOLKIT_HOME"),
+        getenv("ASCEND_TOOLKIT_LATEST_HOME"),
+        getenv("ASCEND_AICPU_PATH"),
+        "/usr/local/Ascend/cann-9.2.0",
+        "/usr/local/Ascend/cann-9.1.0",
+        "/usr/local/Ascend/cann",
+        "/usr/local/Ascend/ascend-toolkit/latest",
+        "/usr/local/Ascend/runtime",
         NULL};
-    g_lib_acl = try_dl(acl);
+    const char *rel[] = {
+        "lib64/%s",
+        "aarch64-linux/lib64/%s",
+        "x86_64-linux/lib64/%s",
+        "fwkacllib/lib64/%s",
+        NULL};
+    int ei = 0;
+    for (int h = 0; homes[h]; h++) {
+        if (!homes[h] || !homes[h][0])
+            continue;
+        for (int r = 0; rel[r] && ei < 40 && n < 44; r++) {
+            snprintf(extra[ei], sizeof(extra[0]), "%s/", homes[h]);
+            snprintf(extra[ei] + strlen(extra[ei]),
+                     sizeof(extra[0]) - strlen(extra[ei]), rel[r], soname);
+            list[n++] = extra[ei];
+            ei++;
+        }
+    }
+    list[n] = NULL;
+    for (int i = 0; list[i]; i++) {
+        void *h = dlopen(list[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h)
+            return h;
+    }
+    return NULL;
+}
+
+static void *try_dl_acl(void) {
+    return try_dl_named("libascendcl.so");
+}
+
+static int ascend_bind_syms(void) {
+    g_lib_acl = try_dl_acl();
     if (!g_lib_acl)
         return -1;
 #define S(fn) do { fn = (void *)sym(g_lib_acl, #fn); if (!fn) return -1; } while (0)
@@ -465,11 +617,30 @@ static int ascend_bind_syms(void) {
     aclrtDestroyStream = (void *)sym(g_lib_acl, "aclrtDestroyStream");
     aclrtSynchronizeStream = (void *)sym(g_lib_acl, "aclrtSynchronizeStream");
     aclrtSynchronizeDevice = (void *)sym(g_lib_acl, "aclrtSynchronizeDevice");
-    aclCreateTensorDesc = (void *)sym(g_lib_acl, "aclCreateTensorDesc");
-    aclDestroyTensorDesc = (void *)sym(g_lib_acl, "aclDestroyTensorDesc");
-    aclCreateDataBuffer = (void *)sym(g_lib_acl, "aclCreateDataBuffer");
-    aclDestroyDataBuffer = (void *)sym(g_lib_acl, "aclDestroyDataBuffer");
-    aclopCompileAndExecute = (void *)sym(g_lib_acl, "aclopCompileAndExecute");
+    g_lib_nnop = try_dl_named("libnnopbase.so");
+    g_lib_opapi = try_dl_named("libopapi_math.so");
+    if (!g_lib_opapi)
+        g_lib_opapi = try_dl_named("libopapi.so");
+    aclCreateTensor = (void *)sym(g_lib_acl, "aclCreateTensor");
+    if (!aclCreateTensor && g_lib_opapi)
+        aclCreateTensor = (void *)sym(g_lib_opapi, "aclCreateTensor");
+    aclDestroyTensor = (void *)sym(g_lib_acl, "aclDestroyTensor");
+    if (!aclDestroyTensor && g_lib_opapi)
+        aclDestroyTensor = (void *)sym(g_lib_opapi, "aclDestroyTensor");
+    aclCreateScalar = (void *)sym(g_lib_acl, "aclCreateScalar");
+    if (!aclCreateScalar && g_lib_opapi)
+        aclCreateScalar = (void *)sym(g_lib_opapi, "aclCreateScalar");
+    aclDestroyScalar = (void *)sym(g_lib_acl, "aclDestroyScalar");
+    if (!aclDestroyScalar && g_lib_opapi)
+        aclDestroyScalar = (void *)sym(g_lib_opapi, "aclDestroyScalar");
+    if (g_lib_opapi) {
+        aclnnAddGetWorkspaceSize = (void *)sym(g_lib_opapi, "aclnnAddGetWorkspaceSize");
+        aclnnAdd = (void *)sym(g_lib_opapi, "aclnnAdd");
+    }
+    if (!aclnnAddGetWorkspaceSize)
+        aclnnAddGetWorkspaceSize = (void *)sym(g_lib_acl, "aclnnAddGetWorkspaceSize");
+    if (!aclnnAdd)
+        aclnnAdd = (void *)sym(g_lib_acl, "aclnnAdd");
     return 0;
 }
 
@@ -517,23 +688,48 @@ static int cuda_prepare_launch(void) {
 }
 
 static int ascend_prepare_launch(void) {
-    if (!aclCreateTensorDesc || !aclCreateDataBuffer || !aclopCompileAndExecute)
+    if (!aclCreateTensor || !aclCreateScalar || !aclnnAddGetWorkspaceSize || !aclnnAdd) {
+        fprintf(stderr,
+                "[error] CANN 9.x launch needs aclnnAdd in libopapi_math.so "
+                "(aclnnAdd=%p GetWorkspaceSize=%p CreateTensor=%p)\n",
+                (void *)aclnnAdd, (void *)aclnnAddGetWorkspaceSize, (void *)aclCreateTensor);
         return -1;
+    }
     int64_t dims[1] = {LAUNCH_N};
-    g_acl_desc = aclCreateTensorDesc(ACL_FLOAT, 1, dims, ACL_FORMAT_ND);
-    size_t bytes = (size_t)LAUNCH_N * sizeof(float);
-    g_acl_db0 = aclCreateDataBuffer(g_launch_a, bytes);
-    g_acl_db1 = aclCreateDataBuffer(g_launch_b, bytes);
-    g_acl_db2 = aclCreateDataBuffer(g_launch_c, bytes);
-    if (!g_acl_desc || !g_acl_db0 || !g_acl_db1 || !g_acl_db2)
+    int64_t strides[1] = {1};
+    g_t_self = aclCreateTensor(dims, 1, ACL_FLOAT, strides, 0, ACL_FORMAT_ND,
+                               dims, 1, g_launch_a);
+    g_t_other = aclCreateTensor(dims, 1, ACL_FLOAT, strides, 0, ACL_FORMAT_ND,
+                                dims, 1, g_launch_b);
+    g_t_out = aclCreateTensor(dims, 1, ACL_FLOAT, strides, 0, ACL_FORMAT_ND,
+                              dims, 1, g_launch_c);
+    float alpha = 1.0f;
+    g_alpha = aclCreateScalar(&alpha, ACL_FLOAT);
+    if (!g_t_self || !g_t_other || !g_t_out || !g_alpha) {
+        fprintf(stderr, "[error] aclCreateTensor/Scalar failed\n");
         return -1;
-    const void *in_desc[2] = {g_acl_desc, g_acl_desc};
-    const void *in_db[2] = {g_acl_db0, g_acl_db1};
-    const void *out_desc[1] = {g_acl_desc};
-    void *out_db[1] = {g_acl_db2};
-    int rc = aclopCompileAndExecute("Add", 2, in_desc, in_db, 1, out_desc, out_db,
-                                    NULL, ACL_ENGINE_SYS, ACL_COMPILE_SYS, NULL, g_stream);
-    return rc == ACL_SUCCESS ? 0 : -1;
+    }
+    uint64_t ws = 0;
+    void *executor = NULL;
+    int rc = aclnnAddGetWorkspaceSize(g_t_self, g_t_other, g_alpha, g_t_out, &ws, &executor);
+    if (rc != ACL_SUCCESS) {
+        fprintf(stderr, "[error] aclnnAddGetWorkspaceSize rc=%d\n", rc);
+        return -1;
+    }
+    if (ws > 0 && ws > g_ws_cap) {
+        if (g_workspace)
+            device_free(g_workspace);
+        g_workspace = NULL;
+        if (device_malloc(&g_workspace, (size_t)ws) != 0)
+            return -1;
+        g_ws_cap = ws;
+    }
+    rc = aclnnAdd(g_workspace, ws, executor, g_stream);
+    if (rc != ACL_SUCCESS) {
+        fprintf(stderr, "[error] aclnnAdd rc=%d\n", rc);
+        return -1;
+    }
+    return 0;
 }
 
 int device_malloc(void **p, size_t n) {
@@ -629,15 +825,21 @@ int device_launch_once(void) {
         return 0;
     }
     if (g_kind == DEV_ASCEND) {
-        const void *in_desc[2] = {g_acl_desc, g_acl_desc};
-        const void *in_db[2] = {g_acl_db0, g_acl_db1};
-        const void *out_desc[1] = {g_acl_desc};
-        void *out_db[1] = {g_acl_db2};
-        return aclopCompileAndExecute("Add", 2, in_desc, in_db, 1, out_desc, out_db,
-                                      NULL, ACL_ENGINE_SYS, ACL_COMPILE_SYS, NULL,
-                                      g_stream) == ACL_SUCCESS
-                   ? 0
-                   : -1;
+        uint64_t ws = 0;
+        void *executor = NULL;
+        int rc = aclnnAddGetWorkspaceSize(g_t_self, g_t_other, g_alpha, g_t_out, &ws, &executor);
+        if (rc != ACL_SUCCESS)
+            return -1;
+        if (ws > g_ws_cap) {
+            if (g_workspace)
+                device_free(g_workspace);
+            g_workspace = NULL;
+            g_ws_cap = 0;
+            if (ws > 0 && device_malloc(&g_workspace, (size_t)ws) != 0)
+                return -1;
+            g_ws_cap = ws;
+        }
+        return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
     }
     return -1;
 }
@@ -664,11 +866,15 @@ int device_prepare_launch(void) {
             return -1;
     } else
         return -1;
-    if (device_launch_once() != 0)
-        return -1;
-    if (device_sync() != 0)
-        return -1;
     g_launch_ready = 1;
+    if (device_launch_once() != 0) {
+        g_launch_ready = 0;
+        return -1;
+    }
+    if (device_sync() != 0) {
+        g_launch_ready = 0;
+        return -1;
+    }
     return 0;
 }
 
@@ -761,9 +967,27 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
         }
     }
     if (!pick) {
+        const char *assume = getenv("HOST_CPU_BENCH_ASSUME_IDLE");
+        if (assume && assume[0] && assume[0] != '0' && device_id >= 0 && want_asc) {
+            static struct cand forced;
+            memset(&forced, 0, sizeof(forced));
+            forced.kind = DEV_ASCEND;
+            forced.id = device_id;
+            forced.idle = 1;
+            snprintf(forced.note, sizeof(forced.note),
+                     "ascend npu%d assume-idle (host prechecked)", device_id);
+            pick = &forced;
+            snprintf(summary + strlen(summary),
+                     sizeof(summary) - strlen(summary),
+                     " | HOST_CPU_BENCH_ASSUME_IDLE device=%d", device_id);
+            set_check(summary);
+        }
+    }
+    if (!pick) {
         snprintf(err, errn,
-                 "no idle NPU/GPU (need util<%.0f%%, 0 compute procs, mem used<%.0fMB). %s",
-                 UTIL_IDLE_MAX, MEM_IDLE_MAX_MB, summary);
+                 "no idle NPU/GPU (need util<%.0f%%, 0 compute procs, "
+                 "HBM used < %.0f%% of capacity or <%gMB). %s",
+                 UTIL_IDLE_MAX, MEM_IDLE_FRAC * 100.0, MEM_IDLE_MAX_MB, summary);
         return -1;
     }
     if (open_runtime(pick->kind, pick->id, err, errn) != 0) {
@@ -785,6 +1009,21 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
 void device_release(void) {
     if (!g_ready)
         return;
+    if (g_kind == DEV_ASCEND) {
+        if (g_t_self && aclDestroyTensor)
+            aclDestroyTensor(g_t_self);
+        if (g_t_other && aclDestroyTensor)
+            aclDestroyTensor(g_t_other);
+        if (g_t_out && aclDestroyTensor)
+            aclDestroyTensor(g_t_out);
+        if (g_alpha && aclDestroyScalar)
+            aclDestroyScalar(g_alpha);
+        g_t_self = g_t_other = g_t_out = g_alpha = NULL;
+        if (g_workspace)
+            device_free(g_workspace);
+        g_workspace = NULL;
+        g_ws_cap = 0;
+    }
     if (g_launch_a)
         device_free(g_launch_a);
     if (g_launch_b)
@@ -793,14 +1032,6 @@ void device_release(void) {
         device_free(g_launch_c);
     g_launch_a = g_launch_b = g_launch_c = NULL;
     if (g_kind == DEV_ASCEND) {
-        if (g_acl_db0 && aclDestroyDataBuffer)
-            aclDestroyDataBuffer(g_acl_db0);
-        if (g_acl_db1 && aclDestroyDataBuffer)
-            aclDestroyDataBuffer(g_acl_db1);
-        if (g_acl_db2 && aclDestroyDataBuffer)
-            aclDestroyDataBuffer(g_acl_db2);
-        if (g_acl_desc && aclDestroyTensorDesc)
-            aclDestroyTensorDesc(g_acl_desc);
         if (g_stream && aclrtDestroyStream)
             aclrtDestroyStream(g_stream);
         if (aclrtResetDevice)

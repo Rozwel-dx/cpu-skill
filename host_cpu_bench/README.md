@@ -140,7 +140,7 @@ CPU 场景不占卡：`preprocess`、`tokenize`、`tokenizer_init`、`dataloader
 
 ### 2.7 `launch`（kind=launch）
 
-**测什么：** 同一颗「极小 Add」下发时延。CUDA：内嵌 PTX 单线程 `a+b`；昇腾：`aclopCompileAndExecute("Add")`。warmup/prepare 里完成 JIT/编译，计时内只下发。
+**测什么：** 同一颗「极小 Add」下发时延。CUDA：内嵌 PTX 单线程 `a+b`；昇腾 CANN 9.1/9.2：`aclnnAddGetWorkspaceSize` + `aclnnAdd`（`libopapi_math.so`）。prepare 里完成第一次 tiling，计时内每次仍走两段式（executor 用完即失效）。
 
 **怎么测：** 每个 `--iters` 内下发 64 次再 sync。默认 20×64=1280 次。看 **每次 launch 的墙钟**（`1e6/units_s` 微秒），不要和 GEMM 算力、也不要和 `rate_mbs` 总分混。
 

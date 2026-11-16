@@ -67,13 +67,13 @@ cmd_run() {
   make -s MARCH="$MARCH"
 
   local BIND=(env)
-  if command -v numactl >/dev/null 2>&1 && [[ "$CPU" != -1 ]]; then
+  if [[ "$CPU" != -1 ]] && command -v numactl >/dev/null 2>&1 && numactl --show >/dev/null 2>&1; then
     BIND=(numactl --physcpubind="$CPU" --localalloc)
-  elif command -v taskset >/dev/null 2>&1 && [[ "$CPU" != -1 ]]; then
+  elif [[ "$CPU" != -1 ]] && command -v taskset >/dev/null 2>&1; then
     BIND=(taskset -c "$CPU")
   fi
 
-  echo "cmd: ${BIND[*]} ./host-cpu-bench --scene $SCENE --backend $BACKEND --cpu $CPU --iters $ITERS"
+  echo "cmd: ${BIND[*]} ./host-cpu-bench --scene $SCENE --backend $BACKEND --cpu $CPU --iters $ITERS ${EXTRA[*]}"
   "${BIND[@]}" ./host-cpu-bench \
     --scene "$SCENE" \
     --backend "$BACKEND" \
