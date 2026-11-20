@@ -30,7 +30,7 @@ GLOSSARY = [
         "name": "seconds",
         "role": "score",
         "meaning": "做完固定 iters 的墙钟时间（CLOCK_MONOTONIC）。",
-        "how": "同工作量下越小越好，和 rate_mbs 互为倒数关系。tokenizer_init 主要看这一项。",
+        "how": "同工作量下越小越好，和 rate_mbs 互为倒数关系。",
         "not": "不要把不同 iters/shape 的 seconds 直接比。",
     },
     {
@@ -38,7 +38,7 @@ GLOSSARY = [
         "role": "score",
         "meaning": "这次对比里的相对分 = 100 × 本机 rate / 本轮最高 rate。",
         "how": "100 分是本轮该场景最快的 CPU，不是绝对满分。总分是 kind=cpu 且 cpu_util>=0.2 的几何平均。",
-        "not": "换一组对比对象，分数会变。startup/copy/launch 不进总分。",
+        "not": "换一组对比对象，分数会变。copy/launch/operator 不进 CPU 总分。",
     },
     {
         "name": "bytes_in",
@@ -99,9 +99,23 @@ GLOSSARY = [
     {
         "name": "kind",
         "role": "gate",
-        "meaning": "场景类别：cpu / startup / copy / launch / pipeline。",
-        "how": "只有 kind=cpu 进入总分。startup 看 seconds；copy/launch 以后插卡再测。",
-        "not": "不要把预处理 MB/s 和下发 us 合成一个分。",
+        "meaning": "场景类别：spec / cpu / copy / launch / operator。",
+        "how": "只有 kind=cpu 进入总分。spec 是步骤 1 的 SPEC CPU 2017 基线，单独对比。copy/launch/operator 也按场景单独对比。",
+        "not": "不要把 SPEC 分数、预处理 MB/s 和下发 us 合成一个分。",
+    },
+    {
+        "name": "step",
+        "role": "gate",
+        "meaning": "规划步骤：1 speccpu，2 dataloader，3 拷贝，4 预处理/下发/完整算子，5 tokenize。",
+        "how": "和 kind 一起看覆盖范围。",
+        "not": "不要按 step 把不同 kind 合成一个总分。",
+    },
+    {
+        "name": "spec_score",
+        "role": "score",
+        "meaning": "SPEC CPU 2017 套件分（如 SPECspeed2017_int_base）。没有官方 metric 时退回 1/seconds。",
+        "how": "同 suite、同 size 下越大越好。kind=spec 用它打相对分，不进 CPU 总分。",
+        "not": "size=test/train 不是 SPEC 发表分。不要和 rate_mbs 混用。",
     },
     {
         "name": "checksum",
@@ -114,7 +128,7 @@ GLOSSARY = [
         "name": "device_check",
         "role": "gate",
         "meaning": "插卡场景开跑前的空闲卡检查：backend、device_id、util/进程/显存摘要。",
-        "how": "必须有空闲卡才执行 h2d/d2h/launch/pipeline。空闲 = 计算占用<5%、无 compute 进程、已用显存<容量的10%。GPU 用 nvidia-smi 或 xpu-smi，NPU 用 npu-smi。失败退出码 4，不跑这些场景。",
+        "how": "必须有空闲卡才执行 h2d/d2h/launch/operator。空闲 = 计算占用<5%、无 compute 进程、已用显存<容量的10%。GPU 用 nvidia-smi 或 xpu-smi，NPU 用 npu-smi。失败退出码 4，不跑这些场景。",
         "not": "显存剩余够用不算空闲。忙卡上的拷贝/下发会偏，本工具直接拒绝。",
     },
 ]
@@ -151,6 +165,10 @@ def work_key(run: dict) -> tuple:
 def rate_of(run: dict) -> float | None:
     if run.get("skipped"):
         return None
+    if run.get("kind") == "spec":
+        spec = float(run.get("spec_score") or 0)
+        if spec > 0:
+            return spec
     r = float(run.get("rate_mbs") or 0)
     if r > 0:
         return r
@@ -188,9 +206,18 @@ def _num(x):
 def comment_scene(scene: dict) -> list[str]:
     """Rule-based notes for first-time readers. Score stays on rate; this is commentary."""
     notes = []
+    kind = scene.get("kind")
+    name = scene.get("scene")
     cpus = [c for c in scene.get("cpus") or [] if not c.get("missing") and not c.get("skipped")]
     if not cpus:
-        if any(c.get("skipped") for c in scene.get("cpus") or []):
+        reasons = [
+            c.get("skip_reason")
+            for c in scene.get("cpus") or []
+            if c.get("skipped") and c.get("skip_reason")
+        ]
+        if reasons:
+            notes.append("该场景未跑：%s" % reasons[0])
+        elif any(c.get("skipped") for c in scene.get("cpus") or []):
             notes.append("该场景尚未实现或后端缺失，没有成绩。")
         return notes
 
@@ -202,6 +229,18 @@ def comment_scene(scene: dict) -> list[str]:
             notes.append(
                 "本场景 %s 与 %s 完成速率接近（都是 %.1f 分），差距主要看下面解释项。"
                 % (win["label"], lose["label"], win["points"])
+            )
+        elif kind == "spec":
+            notes.append(
+                "本场景按 SPEC 分数排名：%s（%.1f 分，spec_score=%s）优于 %s（%.1f 分，spec_score=%s）。"
+                % (
+                    win["label"],
+                    win["points"],
+                    win.get("spec_score"),
+                    lose["label"],
+                    lose["points"],
+                    lose.get("spec_score"),
+                )
             )
         else:
             notes.append(
@@ -248,30 +287,31 @@ def comment_scene(scene: dict) -> list[str]:
                 % (lose["label"], l_mhz, win["label"], w_mhz)
             )
 
-    kind = scene.get("kind")
-    name = scene.get("scene")
     if kind == "cpu" and name == "preprocess":
         notes.append(
             "preprocess 是访存型（layout+cast），IPC 中低、miss 偏高都正常；只把 rate_mbs 当好坏。"
         )
     elif kind == "cpu" and name == "tokenize":
         notes.append(
-            "tokenize 是稳态 BPE（分支+查表），测在线分词吞吐，不是词表加载；IPC 往往高于 preprocess。"
+            "tokenize（step=5）是稳态 BPE，对应 serving / Agent 的 prompt encode，不是词表加载。"
         )
     elif kind == "cpu" and name == "dataloader":
         notes.append(
-            "dataloader 是内存态 decode+pad/collate，不含磁盘。cpu_util 应接近 1；若很低说明实现串了 IO。"
-        )
-    elif kind == "startup":
-        notes.append(
-            "冷启动场景看 seconds，不进入 CPU 总分。不要和稳态 tokenize 的 rate_mbs 混在一起。"
+            "dataloader（step=2）是内存态 decode+pad/collate，不含磁盘。cpu_util 应接近 1。"
         )
     elif kind == "copy":
-        notes.append("拷贝场景看的是 host↔设备路径；cpu_util 低时应记为互连/驱动，而不是 CPU 弱。")
+        notes.append("拷贝场景（step=3）看 Host↔设备路径；cpu_util 低时应记为互连/DMA，而不是 CPU 弱。")
     elif kind == "launch":
-        notes.append("下发场景成绩应看每次 launch 耗时；不要和 GEMM 算力混成一个分。")
-    elif kind == "pipeline":
-        notes.append("流水线是串行墙钟，用来看哪一段占比最大，不是单核算力分。")
+        notes.append("launch（step=4）看每次下发墙钟；不要和 GEMM 或 operator 整算子混成一个分。")
+    elif kind == "operator":
+        notes.append(
+            "operator（step=4）是完整 Add：H2D 输入 → 设备 Add → D2H。不是把其它场景串行拼接，也不代表 GEMM 算力。"
+        )
+    elif kind == "spec":
+        notes.append(
+            "speccpu（step=1）是 SPEC CPU 2017 硬件基线，不与 Host 路径的 rate_mbs 合成总分。"
+            "size=test/train 只用来验证/对比，不是 SPEC 发表分；发表请用 --spec-size ref。"
+        )
     return notes
 
 
@@ -322,6 +362,8 @@ def compare(reports: list[dict]) -> dict:
                 "skip_reason": run.get("skip_reason"),
                 "seconds": run.get("seconds"),
                 "rate_mbs": run.get("rate_mbs"),
+                "spec_score": run.get("spec_score"),
+                "spec_metric": run.get("spec_metric"),
                 "points": None if points is None else round(points, 1),
                 "explain": {
                     "ipc": run.get("ipc"),
@@ -352,6 +394,7 @@ def compare(reports: list[dict]) -> dict:
                 "scenes_in_score": len(overall[rep["label"]]),
                 "idle_check": rep.get("idle_check"),
                 "device_check": rep.get("device_check"),
+                "spec_check": rep.get("spec_check"),
             }
         )
     totals.sort(key=lambda x: (x["cpu_points"] is None, -(x["cpu_points"] or 0)))
@@ -430,6 +473,18 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
             print("           %s" % dc.get("detail"))
     if any(t.get("device_check") for t in cmp.get("totals") or []):
         print()
+    for t in cmp.get("totals") or []:
+        sc = t.get("spec_check") or {}
+        if not sc:
+            continue
+        print(
+            "  spec_check  %s  installed=%s action=%s root=%s"
+            % (t.get("label"), sc.get("installed"), sc.get("action"), sc.get("root") or "")
+        )
+        if sc.get("media"):
+            print("           media=%s" % sc.get("media"))
+    if any(t.get("spec_check") for t in cmp.get("totals") or []):
+        print()
     for sc in cmp["scenes"]:
         w = sc["work"]
         print(
@@ -445,7 +500,18 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                 continue
             ex = cpu.get("explain") or {}
             extra = f"  {cpu['note']}" if cpu.get("note") else ""
-            if mode == "compare":
+            if sc.get("kind") == "spec":
+                spec_s = cpu.get("spec_score")
+                if mode == "compare":
+                    print(
+                        f"  {cpu['label']}: points={cpu['points']}  "
+                        f"spec_score={spec_s} seconds={cpu['seconds']}"
+                    )
+                else:
+                    print(
+                        f"  {cpu['label']}: spec_score={spec_s} seconds={cpu['seconds']}"
+                    )
+            elif mode == "compare":
                 print(
                     f"  {cpu['label']}: points={cpu['points']}  "
                     f"rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}"

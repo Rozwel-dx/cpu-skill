@@ -1,2 +1,4 @@
 *.o
 host-cpu-bench
+__pycache__/
+*.pyc

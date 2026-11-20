@@ -5,26 +5,24 @@
 
 /*
  * Add a scene: implement scene_foo() in scenes/, add one row here.
- * main.c / run.sh do not need other changes.
+ * Step 1 (speccpu) is driven by ./run.sh + speccpu.py. Steps 2–5 are here.
  */
 static const struct scene SCENES[] = {
-    {"preprocess", "cpu",
-     "NHWC fp32 -> NCHW fp16 (host preprocess, no device)", scene_preprocess},
-    {"tokenize", "cpu",
-     "steady-state BPE encode of in-memory text (no device)", scene_tokenize},
-    {"tokenizer_init", "startup",
-     "rebuild vocab+merge tables then one encode (cold start)", scene_tokenizer_init},
-    {"dataloader", "cpu",
+    {"dataloader", "cpu", 2,
      "in-memory varint decode + pad/collate (no disk, no device)", scene_dataloader},
-    {"h2d", "copy",
-     "host-to-device memcpy on an idle CUDA/Ascend card", scene_h2d},
-    {"d2h", "copy",
-     "device-to-host memcpy on an idle CUDA/Ascend card", scene_d2h},
-    {"launch", "launch",
-     "tiny Add launch x N on an idle CUDA/Ascend card", scene_launch},
-    {"pipeline", "pipeline",
-     "serial preprocess -> h2d -> launch -> d2h", scene_pipeline},
-    {NULL, NULL, NULL, NULL},
+    {"h2d", "copy", 3,
+     "host-to-device memcpy on an idle CUDA/Ascend/XPU card", scene_h2d},
+    {"d2h", "copy", 3,
+     "device-to-host memcpy on an idle CUDA/Ascend/XPU card", scene_d2h},
+    {"preprocess", "cpu", 4,
+     "NHWC fp32 -> NCHW fp16 (host preprocess, no device)", scene_preprocess},
+    {"launch", "launch", 4,
+     "tiny Add dispatch x N on an idle card (launch overhead)", scene_launch},
+    {"operator", "operator", 4,
+     "full Add: H2D inputs -> device Add -> D2H output", scene_operator},
+    {"tokenize", "cpu", 5,
+     "steady-state BPE encode (serving / agent prompt path)", scene_tokenize},
+    {NULL, NULL, 0, NULL, NULL},
 };
 
 const struct scene *scene_find(const char *name) {
@@ -39,9 +37,11 @@ const struct scene *scene_find(const char *name) {
 
 void scene_list(void) {
     fputs("scenes:\n", stdout);
+    fputs("  step=1  speccpu          kind=spec      deferred (licensed ISO; not in --scene all)\n",
+          stdout);
     for (int i = 0; SCENES[i].name; i++) {
-        printf("  %-16s kind=%-8s  %s\n",
-               SCENES[i].name, SCENES[i].kind, SCENES[i].blurb);
+        printf("  step=%d  %-16s kind=%-8s  %s\n",
+               SCENES[i].step, SCENES[i].name, SCENES[i].kind, SCENES[i].blurb);
     }
 }
 
@@ -56,5 +56,5 @@ int scene_uses_device(const struct scene *sc) {
         return 0;
     return !strcmp(sc->kind, "copy") ||
            !strcmp(sc->kind, "launch") ||
-           !strcmp(sc->kind, "pipeline");
+           !strcmp(sc->kind, "operator");
 }

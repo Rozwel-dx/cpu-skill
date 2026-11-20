@@ -51,6 +51,11 @@ static int g_xpu_h2d = 1, g_xpu_d2h = 2, g_xpu_d2d = 3;
 static void *g_stream;
 static void *g_launch_a, *g_launch_b, *g_launch_c;
 static int g_launch_ready;
+static void *g_op_a, *g_op_b, *g_op_c;
+static void *g_op_t_self, *g_op_t_other, *g_op_t_out;
+static size_t g_op_nelem;
+static int g_op_ready;
+static unsigned g_cuda_n;
 
 static int (*cuInit)(unsigned);
 static int (*cuCtxGetCurrent)(void *);
@@ -956,9 +961,15 @@ static void *try_dl_named(const char *soname) {
         getenv("ASCEND_AICPU_PATH"),
         "/usr/local/Ascend/cann-9.2.0",
         "/usr/local/Ascend/cann-9.1.0",
+        "/usr/local/Ascend/cann-8.5.1",
+        "/usr/local/Ascend/cann-8.5.0",
+        "/usr/local/Ascend/cann-8.0.0",
         "/usr/local/Ascend/cann",
         "/usr/local/Ascend/ascend-toolkit/latest",
+        "/usr/local/Ascend/ascend-toolkit/8.0.0",
+        "/usr/local/Ascend/nnrt/latest",
         "/usr/local/Ascend/runtime",
+        "/usr/local/Ascend",
         NULL};
     const char *rel[] = {
         "lib64/%s",
@@ -1281,22 +1292,38 @@ static const char *kPtx =
     ".visible .entry host_bench_add(\n"
     "\t.param .u64 _a,\n"
     "\t.param .u64 _b,\n"
-    "\t.param .u64 _c\n"
+    "\t.param .u64 _c,\n"
+    "\t.param .u32 _n\n"
     ")\n"
     "{\n"
-    "\t.reg .u64 %a, %b, %c;\n"
+    "\t.reg .pred %p;\n"
+    "\t.reg .u32 %tid, %ntid, %cta, %i, %n;\n"
+    "\t.reg .u64 %a, %b, %c, %off, %pa, %pb, %pc;\n"
     "\t.reg .f32 %x, %y, %z;\n"
+    "\tld.param.u32 %n, [_n];\n"
+    "\tmov.u32 %tid, %tid.x;\n"
+    "\tmov.u32 %ntid, %ntid.x;\n"
+    "\tmov.u32 %cta, %ctaid.x;\n"
+    "\tmad.lo.u32 %i, %cta, %ntid, %tid;\n"
+    "\tsetp.ge.u32 %p, %i, %n;\n"
+    "\t@%p ret;\n"
     "\tld.param.u64 %a, [_a];\n"
     "\tld.param.u64 %b, [_b];\n"
     "\tld.param.u64 %c, [_c];\n"
-    "\tld.global.f32 %x, [%a];\n"
-    "\tld.global.f32 %y, [%b];\n"
+    "\tmul.wide.u32 %off, %i, 4;\n"
+    "\tadd.u64 %pa, %a, %off;\n"
+    "\tadd.u64 %pb, %b, %off;\n"
+    "\tadd.u64 %pc, %c, %off;\n"
+    "\tld.global.f32 %x, [%pa];\n"
+    "\tld.global.f32 %y, [%pb];\n"
     "\tadd.f32 %z, %x, %y;\n"
-    "\tst.global.f32 [%c], %z;\n"
+    "\tst.global.f32 [%pc], %z;\n"
     "\tret;\n"
     "}\n";
 
 static int cuda_prepare_launch(void) {
+    if (g_cufn)
+        return 0;
     if (!cuInit || !cuModuleLoadData || !cuModuleGetFunction || !cuLaunchKernel)
         return -1;
     if (cuInit(0) != CUDA_SUCCESS)
@@ -1476,8 +1503,9 @@ int device_launch_once(void) {
     if (!g_launch_ready)
         return -1;
     if (g_kind == DEV_CUDA) {
-        void *args[] = {&g_launch_a, &g_launch_b, &g_launch_c};
-        if (cuLaunchKernel(g_cufn, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL) != CUDA_SUCCESS)
+        g_cuda_n = (unsigned)LAUNCH_N;
+        void *args[] = {&g_launch_a, &g_launch_b, &g_launch_c, &g_cuda_n};
+        if (cuLaunchKernel(g_cufn, 1, 1, 1, LAUNCH_N, 1, 1, 0, NULL, args, NULL) != CUDA_SUCCESS)
             return -1;
         return 0;
     }
@@ -1542,6 +1570,133 @@ int device_prepare_launch(void) {
         return -1;
     }
     return 0;
+}
+
+static int ascend_prepare_operator(size_t nelem) {
+    if (!aclCreateTensor || !aclCreateScalar || !aclnnAddGetWorkspaceSize || !aclnnAdd)
+        return -1;
+    if (g_op_t_self && aclDestroyTensor)
+        aclDestroyTensor(g_op_t_self);
+    if (g_op_t_other && aclDestroyTensor)
+        aclDestroyTensor(g_op_t_other);
+    if (g_op_t_out && aclDestroyTensor)
+        aclDestroyTensor(g_op_t_out);
+    g_op_t_self = g_op_t_other = g_op_t_out = NULL;
+    int64_t dims[1] = {(int64_t)nelem};
+    int64_t strides[1] = {1};
+    g_op_t_self = aclCreateTensor(dims, 1, ACL_FLOAT, strides, 0, ACL_FORMAT_ND,
+                                  dims, 1, g_op_a);
+    g_op_t_other = aclCreateTensor(dims, 1, ACL_FLOAT, strides, 0, ACL_FORMAT_ND,
+                                   dims, 1, g_op_b);
+    g_op_t_out = aclCreateTensor(dims, 1, ACL_FLOAT, strides, 0, ACL_FORMAT_ND,
+                                 dims, 1, g_op_c);
+    if (!g_alpha) {
+        float alpha = 1.0f;
+        g_alpha = aclCreateScalar(&alpha, ACL_FLOAT);
+    }
+    if (!g_op_t_self || !g_op_t_other || !g_op_t_out || !g_alpha)
+        return -1;
+    uint64_t ws = 0;
+    void *executor = NULL;
+    int rc = aclnnAddGetWorkspaceSize(g_op_t_self, g_op_t_other, g_alpha, g_op_t_out,
+                                      &ws, &executor);
+    if (rc != ACL_SUCCESS)
+        return -1;
+    if (ws > g_ws_cap) {
+        if (g_workspace)
+            device_free(g_workspace);
+        g_workspace = NULL;
+        g_ws_cap = 0;
+        if (ws > 0 && device_malloc(&g_workspace, (size_t)ws) != 0)
+            return -1;
+        g_ws_cap = ws;
+    }
+    return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
+}
+
+int device_prepare_operator(size_t nelem) {
+    if (nelem < 1)
+        return -1;
+    if (g_op_ready && g_op_nelem == nelem)
+        return 0;
+    if (g_op_a) {
+        device_free(g_op_a);
+        device_free(g_op_b);
+        device_free(g_op_c);
+        g_op_a = g_op_b = g_op_c = NULL;
+    }
+    g_op_ready = 0;
+    g_op_nelem = nelem;
+    size_t bytes = nelem * sizeof(float);
+    if (device_malloc(&g_op_a, bytes) != 0 ||
+        device_malloc(&g_op_b, bytes) != 0 ||
+        device_malloc(&g_op_c, bytes) != 0)
+        return -1;
+    if (g_kind == DEV_CUDA) {
+        if (cuda_prepare_launch() != 0)
+            return -1;
+    } else if (g_kind == DEV_ASCEND) {
+        if (ascend_prepare_operator(nelem) != 0)
+            return -1;
+    } else if (g_kind == DEV_XPU) {
+        /* Full-size D2D stands in for Add on XPU. */
+    } else
+        return -1;
+    g_op_ready = 1;
+    if (device_operator_once() != 0 || device_sync() != 0) {
+        g_op_ready = 0;
+        return -1;
+    }
+    return 0;
+}
+
+int device_operator_once(void) {
+    if (!g_op_ready)
+        return -1;
+    if (g_kind == DEV_CUDA) {
+        g_cuda_n = (unsigned)g_op_nelem;
+        unsigned block = 256;
+        unsigned grid = (g_cuda_n + block - 1) / block;
+        if (grid < 1)
+            grid = 1;
+        void *args[] = {&g_op_a, &g_op_b, &g_op_c, &g_cuda_n};
+        if (cuLaunchKernel(g_cufn, grid, 1, 1, block, 1, 1, 0, NULL, args, NULL) != CUDA_SUCCESS)
+            return -1;
+        return 0;
+    }
+    if (g_kind == DEV_ASCEND) {
+        uint64_t ws = 0;
+        void *executor = NULL;
+        int rc = aclnnAddGetWorkspaceSize(g_op_t_self, g_op_t_other, g_alpha, g_op_t_out,
+                                          &ws, &executor);
+        if (rc != ACL_SUCCESS)
+            return -1;
+        if (ws > g_ws_cap) {
+            if (g_workspace)
+                device_free(g_workspace);
+            g_workspace = NULL;
+            g_ws_cap = 0;
+            if (ws > 0 && device_malloc(&g_workspace, (size_t)ws) != 0)
+                return -1;
+            g_ws_cap = ws;
+        }
+        return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
+    }
+    if (g_kind == DEV_XPU)
+        return xpu_do_copy(g_op_c, g_op_a, g_op_nelem * sizeof(float), g_xpu_d2d);
+    return -1;
+}
+
+int device_operator_roundtrip(const void *ha, const void *hb, void *hc, size_t bytes) {
+    if (!g_op_ready || bytes != g_op_nelem * sizeof(float))
+        return -1;
+    if (device_h2d(g_op_a, ha, bytes) != 0)
+        return -1;
+    if (device_h2d(g_op_b, hb, bytes) != 0)
+        return -1;
+    if (device_operator_once() != 0 || device_sync() != 0)
+        return -1;
+    return device_d2h(hc, g_op_c, bytes) != 0 || device_sync() != 0 ? -1 : 0;
 }
 
 static int open_runtime(int kind, int id, char *err, size_t errn) {
@@ -1701,7 +1856,14 @@ void device_release(void) {
             aclDestroyTensor(g_t_out);
         if (g_alpha && aclDestroyScalar)
             aclDestroyScalar(g_alpha);
+        if (g_op_t_self && aclDestroyTensor)
+            aclDestroyTensor(g_op_t_self);
+        if (g_op_t_other && aclDestroyTensor)
+            aclDestroyTensor(g_op_t_other);
+        if (g_op_t_out && aclDestroyTensor)
+            aclDestroyTensor(g_op_t_out);
         g_t_self = g_t_other = g_t_out = g_alpha = NULL;
+        g_op_t_self = g_op_t_other = g_op_t_out = NULL;
         if (g_workspace)
             device_free(g_workspace);
         g_workspace = NULL;
@@ -1714,6 +1876,13 @@ void device_release(void) {
     if (g_launch_c)
         device_free(g_launch_c);
     g_launch_a = g_launch_b = g_launch_c = NULL;
+    if (g_op_a)
+        device_free(g_op_a);
+    if (g_op_b)
+        device_free(g_op_b);
+    if (g_op_c)
+        device_free(g_op_c);
+    g_op_a = g_op_b = g_op_c = NULL;
     if (g_kind == DEV_ASCEND) {
         if (g_stream && aclrtDestroyStream)
             aclrtDestroyStream(g_stream);
@@ -1734,8 +1903,13 @@ void device_release(void) {
         }
     }
     g_stream = NULL;
+    g_cufn = NULL;
+    g_cumod = NULL;
+    g_cuctx = NULL;
     g_ready = 0;
     g_launch_ready = 0;
+    g_op_ready = 0;
+    g_op_nelem = 0;
     g_kind = DEV_NONE;
     g_id = -1;
     g_xpu_flavor = XPU_FLAVOR_NONE;

@@ -1,35 +1,45 @@
 # Host CPU bench
 
-给 **x86 / ARM 服务器** 对比「模型推理和训练在 Host 侧容易卡住设备」的那段路径。  
-不测 NPU/GPU GEMM，不把 IPC×频率当成分数。
+给 **x86 / ARM 服务器** 对比推理/训练里容易把加速器饿死的 Host 路径。  
+不把 IPC×频率当成绩；设备 GEMM 不作为本工具的总分。
 
-CPU 场景不占卡：`preprocess`、`tokenize`、`tokenizer_init`、`dataloader`。  
-插卡场景：`h2d` / `d2h` / `launch` / `pipeline`，走真实 `cudaMemcpy` / `aclrtMemcpy` / `xpu_memcpy`（或 Level Zero copy）和下发。  
-**没有空闲卡就报错（退出码 4），不执行这些场景**；不会用 CPU `memcpy` 冒充。空闲 = 计算占用 <5%、没有 compute 进程、已用显存 < 容量的 10%。显存剩余够用但卡上有推理，不算空闲。  
-GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑芯 `-m` / Intel `discovery`）。NPU 仍用 `npu-smi`。
+规划分五步。第 1 步 **SPEC CPU 2017** 由 `./run.sh` 检测/安装后调用 `runcpu`；第 2–5 步在本仓库 C 二进制里。`./run.sh list` 会打印 `step` 与 `kind`。
+
+| 步骤 | 用例 | kind | 说明 |
+|---|---|---|---|
+| 1 | `speccpu` | `spec` | 检测到安装则直接跑；否则用本机已有的许可 ISO/tar 安装后再跑 |
+| 2 | `dataloader` | `cpu` | 内存态 decode + pad/collate |
+| 3 | `h2d` / `d2h` | `copy` | 真实 Host↔设备拷贝 |
+| 4 | `preprocess` | `cpu` | layout + 类型转换 |
+| 4 | `launch` | `launch` | 极小 Add 的下发开销 |
+| 4 | `operator` | `operator` | **完整算子**：H2D 输入 → 设备 Add → D2H。不是把其它场景串行拼一遍 |
+| 5 | `tokenize` | `cpu` | 稳态分词，对应 serving / Agent 的 prompt encode |
+
+插卡场景走真实 `cudaMemcpy` / `aclrtMemcpy` / `xpu_memcpy`（或 Level Zero）和 Add。  
+**没有空闲卡就退出码 4**，不用 CPU `memcpy` 冒充。空闲 = 计算占用 <5%、无 compute 进程、已用显存 < 容量 10%。  
+GPU：有 `nvidia-smi` 用 NVIDIA，否则 `xpu-smi`。NPU：`npu-smi`。
 
 入口只有 `./run.sh`。
 
 ```bash
-./run.sh run --scene preprocess --cpu 0 --iters 20 --label w24 --out w24.json
-./run.sh run --scene tokenize --cpu 0 --iters 20 --label w24 --out w24-tok.json
+./run.sh run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
 ./run.sh run --scene dataloader --cpu 0 --iters 20 --label w24 --out w24-dl.json
-./run.sh run --scene tokenizer_init --cpu 0 --iters 20 --label w24 --out w24-init.json
 ./run.sh run --scene h2d --backend auto --cpu 0 --iters 20 --label w24 --out w24-h2d.json
-./run.sh run --scene launch --backend auto --cpu 0 --iters 20 --label w24 --out w24-launch.json
-./run.sh report w24.json
-./run.sh compare w24.json xeon.json
+./run.sh run --scene operator --backend auto --cpu 0 --iters 20 --label w24 --out w24-op.json
+./run.sh run --scene tokenize --cpu 0 --iters 20 --label w24 --out w24-tok.json
+./run.sh report w24-dl.json
+./run.sh compare w24-dl.json xeon-dl.json
 ./run.sh glossary
 ./run.sh list
 ```
 
 **分数只看完成速率**（`rate_mbs`，没有则用 `1/seconds`）。  
-`ipc` / `miss_rate` / `mhz` / `cpu_util` 只解释为什么快或慢，不进总分。  
-总分只汇总 `kind=cpu` 且 `cpu_util>=0.2` 的场景（几何平均）。`tokenizer_init` 是 `startup`，只看秒数，不进总分。  
-`h2d`/`d2h`/`launch`/`pipeline` 各自对比，不和 CPU 场景合成一个「谁 CPU 更强」。
+`ipc` / `miss_rate` / `mhz` / `cpu_util` 只解释，不进总分。  
+CPU 总分：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / preprocess / tokenize）。  
+`h2d`/`d2h`/`launch`/`operator` 各自对比，不和 CPU 合成一个分。
 
-两边必须相同：`--scene`、`--n --c --h --w`、`--iters`。`--cpu` 用各自空闲的一颗物理核。  
-可选 `--native`（`-march=native`）：要么两边都加，要么都不加。
+两边必须相同：`--scene`、`--n --c --h --w`、`--iters`。`--cpu` 用各自空闲物理核。  
+`--native` 要么两边都开，要么都不开。
 
 ---
 
@@ -38,6 +48,7 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 | 子命令 | 做什么 |
 |---|---|
 | `run` | 编译、绑核、闲核检查、压测，可选把 JSON 落到 `--out` |
+| `spec-install` | 交互安装 SPEC CPU 2017：确认许可 → 安装目录 → 本地 ISO 或 SPEC 客户下载 URL |
 | `report` | 读 **一份** JSON：打印绝对值 + 指标含义 + 点评，**不打相对分** |
 | `compare` | 两份及以上 JSON：每场景 0–100 分 + 总分 + 点评 |
 | `glossary` | 只打印指标含义 |
@@ -48,7 +59,11 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
-| `--scene NAME` | `preprocess` | 场景名，或 `all`（CPU 场景照跑；插卡场景无空闲卡则报错、不执行） |
+| `--scene NAME` | 必填 | 场景名，或 `all`（步骤 2–5：dataloader / h2d / d2h / preprocess / launch / operator / tokenize。`speccpu` 暂不纳入，需单独 `--scene speccpu`） |
+| `--spec-size` | `test` | SPEC 工作量：`test` / `train` / `ref`。`test` 只验证安装和相对快慢，不是发表分 |
+| `--spec-suite` | `intspeed` | `intspeed`（单核，默认）/ `fpspeed` / `intrate` / `fprate` |
+| `--spec-root` | 自动 | 已安装的 SPEC 树。也可用环境变量 `SPEC_CPU2017_ROOT` |
+| `--spec-iso` | 自动 | 许可 ISO/tar 路径。也可用 `SPEC_CPU2017_ISO` |
 | `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程 |
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
@@ -67,47 +82,44 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 
 ## 2. 场景
 
-`kind=cpu` 的可以不插卡、同一份 C 在 x86/ARM 上比。  
-`kind=startup` 是一次性加载，不进总分。  
-`kind=copy/launch/pipeline` 必须有空闲 CUDA 或 Ascend 卡。
+`kind=cpu`：不占卡，同一份 C 在 x86/ARM 上比。  
+`kind=copy` / `launch` / `operator`：必须有空闲卡。  
+形状参数对每个场景含义不同，CLI 仍用 `--n --c --h --w`，默认 `8 64 128 128`。
 
-形状参数对每个场景含义不同，但 CLI 仍用 `--n --c --h --w`，默认都是 `8 64 128 128`，方便直接对比。
+已删除：`tokenizer_init`（冷启动，不在主集）；旧 `pipeline`（把 preprocess/H2D/launch/D2H 串行拼一遍，不代表真实算子）。
 
-### 2.1 `preprocess`（已实现，kind=cpu）
+### 2.1 `speccpu`（step=1，kind=spec）
 
-**测什么：** Host 侧最常见的上卡前处理——把 `NHWC fp32` 转成 `NCHW fp16`（标量 layout + 窄类型，不开 `-ffast-math`）。
+**测什么：** SPEC CPU 2017 硬件基线。默认 `intspeed`（单拷贝，和本工具其它单核场景同一思路）。不与 Host 路径的 `rate_mbs` 合成总分。
 
-**怎么测：** 生成一块 `n×h×w×c` 的 fp32，循环 `--iters` 次做转换。默认相当于 `8×128×128×64`，约 33.5 MB 输入 × 20 轮。
+**怎么测：** 目前 **不进 `--scene all`**。有许可 ISO 后再单独跑 `./run.sh spec-install` 和 `./run.sh run --scene speccpu`。
 
-**报什么：** `rate_mbs`（输入字节 / 墙钟）、`units_s`（samples/s）。checksum 必须两边一致。
+1. 已安装（`bin/runcpu` + `shrc`，或 `SPEC` / `SPEC_CPU2017_ROOT`）→ 直接 `runcpu`。
+2. 未安装但本机有许可介质（`cpu2017*.iso` / tar，或 `SPEC_CPU2017_ISO`）→ 装到 `/home/s30027115/cpu2017`（可用 `--spec-root` 改）再跑。
+3. 都没有 → skip，退出码 5。`--scene all` 不含这一步。
 
-**为什么容易 HostBound：** 视觉/多模态推理和训练里，解码后的图往往还要改布局、降精度才能 H2D。这段在 CPU 上、在主线程或 worker 里，设备在等。访存跨步大，频率优势经常吃不满（Xeon 不一定能拉到 4 GHz），和「单核算力跑分」不是一回事。
+ISO **只能从 SPEC 购买后下载**，没有公开免费地址：
 
-**形状：** `n` batch，`c` 通道，`h` `w` 空间。
+- 产品页：https://www.spec.org/cpu2017/
+- 订购：https://www.spec.org/order/ （SPEC CPU 2017 V1.1.9；商业约 $1000，高校/非营利有折扣）
 
-### 2.2 `tokenize`（已实现，kind=cpu）
+买到后交互安装（会问安装目录；给本地 ISO 路径，或你从 SPEC 客户区复制的下载 URL）：
 
-**测什么：** **稳态** 在线分词。内置一份可复现的 BPE（8192 merges，无外置词表、无 HuggingFace），对内存里的固定语料反复 encode。
+```bash
+./run.sh spec-install
+# 非交互：已有 ISO
+./run.sh spec-install --root /home/s30027115/cpu2017 --iso /home/s30027115/cpu2017.iso --yes
+```
 
-**怎么测：** `n` 段文本，每段 `h*w` 字节（默认 8 段 × 16384 字节），每轮对全部文档 encode，共 `--iters` 轮。先建 merge 表再进入循环；建表相对 encode 应很小。
+本工具 **不会去网盘/镜像站抓未授权副本**。默认安装目录 `/home/s30027115/cpu2017`。
 
-**报什么：** `rate_mbs`（语料字节 / 墙钟）、`units_s`（tokens/s）。
+默认 `--spec-size test`、`--spec-iters 1`，用来确认工具链和做同 size 的相对对比。正式分数用 `--spec-size ref`（整套 intspeed 往往数小时）。
 
-**为什么容易 HostBound：** 预训练若在 DataLoader 里现场 tokenize，或推理 serving 每个请求都 encode，这是最典型的 CPU 热点之一。分支 + 查表，和 preprocess 的访存 transpose 不同，单核 IPC/SIMD 差距更容易露出来。它测的是 **每秒能分多少字**，不是加载 tokenizer。
+**报什么：** `spec_score`（如 `SPECspeed2017_int_base`，没有 metric 时用套件墙钟的倒数排名）、各子项 `benchmarks[]`。`kind=spec` 不进 CPU 几何平均。
 
-**形状：** `n` 文档数；每文档字节 = `h*w`；`c` 未用。
+**形状：** `--n --c --h --w` 对 SPEC 无意义。多核吞吐改 `--spec-suite intrate --spec-copies N`。
 
-### 2.3 `tokenizer_init`（已实现，kind=startup）
-
-**测什么：** tokenizer **冷启动**：重建 piece 哈希表（约 `n*c*h` 条，默认 65536，夹在 4096–65536）+ BPE merge 表，再 encode 一段 4KB 探测文本。重复 `--iters` 次以便计时稳定。
-
-**报什么：** 主要看 `seconds`（以及派生的 `rate_mbs`）。**不进入 CPU 总分。**
-
-**为什么容易 HostBound：** 短任务、拉起 serving、每个实验进程 `from_pretrained` 时，读词表、建哈希、第一次 encode 会占掉数秒。稳态训练可以摊掉，所以单独成场景，避免和 `tokenize` 抢分。
-
-**形状：** piece 数 ≈ `n*c*h`；`w` 未用。
-
-### 2.4 `dataloader`（已实现，kind=cpu）
+### 2.2 `dataloader`（step=2，kind=cpu）
 
 **测什么：** DataLoader **worker 在 CPU 上、且数据已在内存** 的那一段：解析 length-prefixed + varint 记录 → 变长 decode → pad 成 batch 的 `input_ids` + `attention_mask`。不读磁盘、不访问设备。
 
@@ -119,7 +131,7 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 
 **形状：** `n` batch；`c` 样本池倍数；`max_seq=h*w`。
 
-### 2.5 `h2d`（kind=copy）
+### 2.3 `h2d`（step=3，kind=copy）
 
 **测什么：** Host→Device 真实拷贝。CUDA 走 `cudaMemcpy`，昇腾走 `aclrtMemcpy`，XPU 走 `xpu_memcpy` 或 Level Zero `zeCommandListAppendMemoryCopy`。优先 pinned host 内存；申请不到再退回普通 `malloc`（接近 pin 池不够时的路径）。
 
@@ -131,7 +143,7 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 
 **形状：** 与 preprocess 相同，按 fp32 字节计。
 
-### 2.6 `d2h`（kind=copy）
+### 2.4 `d2h`（step=3，kind=copy）
 
 **测什么：** Device→Host 真实拷贝，同样必须空闲卡。先 seed 一次 H2D，再循环 D2H。
 
@@ -139,21 +151,47 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 
 **为什么容易 HostBound：** 推理逐 token 回传 logits/id、训练频繁 `.item()` / 打日志 / 存 ckpt，都会把设备等在 D2H 上。默认测的是大块带宽；逐 token 那种小块延迟，把 `--n --c --h --w` 改小即可。
 
-### 2.7 `launch`（kind=launch）
+### 2.5 `preprocess`（step=4，kind=cpu）
 
-**测什么：** 同一颗「极小 Add」下发时延。CUDA：内嵌 PTX 单线程 `a+b`；昇腾 CANN 9.1/9.2：`aclnnAddGetWorkspaceSize` + `aclnnAdd`（`libopapi_math.so`）；XPU：设备侧极小 D2D copy（`xpu_memcpy` / Level Zero）。prepare 里完成第一次 tiling，计时内每次仍走两段式（executor 用完即失效）。
+**测什么：** Host 侧上卡前处理——`NHWC fp32` → `NCHW fp16`（标量 layout + 窄类型，不开 `-ffast-math`）。
+
+**怎么测：** 生成一块 `n×h×w×c` 的 fp32，循环 `--iters` 次转换。默认约 33.5 MB 输入 × 20 轮。
+
+**报什么：** `rate_mbs`（输入字节 / 墙钟）、`units_s`（samples/s）。checksum 必须两边一致。
+
+**为什么容易 HostBound：** 视觉/多模态上卡前改布局、降精度。访存跨步大，和单核 SPEC 不是一回事。
+
+**形状：** `n` batch，`c` 通道，`h` `w` 空间。
+
+### 2.6 `launch`（step=4，kind=launch）
+
+**测什么：** 同一颗「极小 Add」的下发时延（8 个 float）。CUDA：内嵌 PTX 逐元素 `a+b`；昇腾 CANN 9.1/9.2：`aclnnAddGetWorkspaceSize` + `aclnnAdd`；XPU：极小 D2D。prepare 里完成第一次 tiling，计时内每次仍走两段式。
 
 **怎么测：** 每个 `--iters` 内下发 64 次再 sync。默认 20×64=1280 次。看 **每次 launch 的墙钟**（`1e6/units_s` 微秒），不要和 GEMM 算力、也不要和 `rate_mbs` 总分混。
 
 **为什么容易 HostBound：** eager 下每个算子都是 Host 调 runtime。卡上已有推理时，测到的是排队而不是下发，所以无空闲卡直接拒绝。首次图编译是另一件事，已被放到 warmup。
 
-### 2.8 `pipeline`（kind=pipeline）
+### 2.7 `operator`（step=4，kind=operator）
 
-**测什么：** 串行 `preprocess → H2D → launch → D2H`，看 Host 路径整段墙钟，不是单核分。
+**测什么：** 完整执行一颗 Add：两块输入 H2D → 设备侧逐元素 Add → 结果 D2H。测的是「一次算子」的 Host+设备往返，**不是**把 dataloader/preprocess/H2D/launch 串行拼接。CUDA 为按元素 PTX Add；昇腾为 `aclnnAdd`；XPU 仍用等长 D2D 作为占位。
 
-**报什么：** `rate_mbs` 按 preprocess 输入字节计。`cpu_util` 会因拷贝/下发变低。
+**怎么测：** 形状与 `h2d` 相同（默认约 33.5 MB × 2 输入）。每轮 roundtrip 一次并 sync。无空闲卡退出 4。
 
-**为什么容易 HostBound：** 真实 step 是这几段串起来的；只看预处理会漏掉拷贝和下发。
+**报什么：** `rate_mbs` 按两路输入字节计；`units_s` 为 ops/s。不要当 GEMM 算力。
+
+**为什么容易 HostBound：** eager 一步包含拷贝和下发；整算子墙钟里 Host 和 DMA 都可见。首次 tiling/JIT 在 warmup。
+
+### 2.8 `tokenize`（step=5，kind=cpu）
+
+**测什么：** **稳态** 在线分词，对应 serving / Agent 每轮对 prompt（含历史）的 encode。内置可复现 BPE（8192 merges），无 HuggingFace 文件。
+
+**怎么测：** `n` 段文本，每段 `h*w` 字节，每轮对全部文档 encode，`--iters` 轮。merge 表在计时前建好。
+
+**报什么：** `rate_mbs`（语料字节 / 墙钟）、`units_s`（tokens/s）。
+
+**为什么放在第 5 步：** 预训练若已离线分词，热路径可以忽略；在线推理和 Agent 多轮则反复 tokenize。当前实现仍是单核稳态 encode；多核并发 / 多轮对话是后续扩展，不是 `tokenizer_init` 冷启动。
+
+**形状：** `n` 文档数；每文档字节 = `h*w`；`c` 未用。
 
 不单独做的项（刻意合并或排除）：
 
@@ -180,13 +218,15 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 | `checksum` | 防止循环被优化掉 | 两边必须相同，否则路径变了 | 当正确性测试集 |
 
 `compare` 总分：对本机所有 `kind=cpu` 且 `cpu_util>=0.2` 的 `points` 做几何平均。  
-`tokenizer_init`、skip 掉的插卡场景都不进总分。
+`spec` / `copy` / `launch` / `operator` 以及 skip 掉的场景不进 CPU 总分。
 
 ### 门槛（成绩能不能当 CPU 分）
 
 | 字段 | 含义 | 怎么用 |
 |---|---|---|
-| `kind` | `cpu` / `startup` / `copy` / `launch` / `pipeline` | 只有 `cpu` 进总分 |
+| `kind` | `spec` / `cpu` / `copy` / `launch` / `operator` | 只有 `cpu` 进总分 |
+| `step` | 规划步骤 1–5 | 与上表对应 |
+| `spec_score` | SPEC 套件分 | 只用于 `kind=spec`。test/train 不是发表分 |
 | `device_check` | 空闲卡探测摘要 | 插卡场景必须 `ok=true`。失败则这些场景没跑，退出码 4 |
 | `cpu_util` | 进程 CPU 时间 / 墙钟 | 接近 1 = 核在干活；`<0.2` 多半在等设备/IO，这行不当算力分 |
 | `idle_check.busy_pct` | 开跑前 1 秒，绑定核非 idle 占比（user/system/irq，不含 iowait） | 默认阈值 5%，超了告警。核上已有别人时 `rate_mbs`/`ipc` 会偏 |
@@ -217,7 +257,7 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 2. `--native` 两边同开或同关。默认关 = 可移植 `-O3`，比的是同一份标量代码。  
 3. 绑空闲物理核；看 `idle_check`。  
 4. checksum 一致。  
-5. 不要把 `startup`、将来的 copy/launch 和 `cpu` 场景合成一个「谁 CPU 更强」。  
+5. 不要把 spec / copy / launch / operator 和 `cpu` 场景合成一个「谁 CPU 更强」。  
 6. `dataloader` 不是磁盘测试；磁盘带宽请另测。
 
 ---
@@ -229,4 +269,4 @@ GPU 空闲检查：有 `nvidia-smi` 用 NVIDIA；没有则用 `xpu-smi`（昆仑
 3. 新 `.c` 写入 `Makefile` 的 `SRC`。  
 4. 在本 README 补「测什么 / 报什么 / 为什么 HostBound」。
 
-H2D/D2H/launch 按 `backend=auto|ascend|cuda|xpu` 调 `aclrtMemcpy`/`cudaMemcpy`/`xpu_memcpy` 和下发；没有空闲卡就报错退出，不要用 CPU `memcpy` 冒充。
+H2D/D2H/launch/operator 按 `backend=auto|ascend|cuda|xpu` 调真实拷贝和 Add；没有空闲卡就报错退出，不要用 CPU `memcpy` 冒充。

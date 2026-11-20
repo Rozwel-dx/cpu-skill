@@ -32,7 +32,8 @@ struct scene_result {
 
 struct scene {
     const char *name;
-    const char *kind;  /* cpu | startup | copy | launch | pipeline */
+    const char *kind;  /* cpu | copy | launch | operator */
+    int step;          /* 1 speccpu via run.sh; 2–5 in this binary */
     const char *blurb;
     int (*run)(const struct scene_cfg *cfg, struct scene_result *out);
 };
@@ -67,11 +68,10 @@ void pmu_close(struct pmu *p);
 
 int scene_preprocess(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_tokenize(const struct scene_cfg *cfg, struct scene_result *out);
-int scene_tokenizer_init(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_dataloader(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_launch(const struct scene_cfg *cfg, struct scene_result *out);
-int scene_pipeline(const struct scene_cfg *cfg, struct scene_result *out);
+int scene_operator(const struct scene_cfg *cfg, struct scene_result *out);
 
 #endif

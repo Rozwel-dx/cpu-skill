@@ -16,8 +16,9 @@ static uint64_t nsec_of(clockid_t id) {
 static void usage(void) {
     fputs(
         "usage: host-cpu-bench --scene NAME [options]\n"
-        "  --scene NAME       preprocess | tokenize | tokenizer_init | dataloader |\n"
-        "                     h2d | d2h | launch | pipeline | all\n"
+        "  --scene NAME       dataloader | h2d | d2h | preprocess | launch |\n"
+        "                     operator | tokenize | all\n"
+        "                     (speccpu is step 1; run it through ./run.sh)\n"
         "  --backend NAME     cpu | auto | ascend | cuda | xpu   (default cpu; device scenes treat cpu as auto)\n"
         "  --device N         only this GPU/NPU id (default -1 = first idle card)\n"
         "  --cpu N            bind this physical CPU (default 0, -1 = no bind)\n"
@@ -32,7 +33,7 @@ static void usage(void) {
         "  -v                 verbose\n"
         "\n"
         "Score is wall seconds / rate. IPC, miss_rate, mhz, cpu_util explain only.\n"
-        "h2d/d2h/launch/pipeline need an idle card; otherwise exit 4 and do not run them.\n",
+        "h2d/d2h/launch/operator need an idle card; otherwise exit 4 and do not run them.\n",
         stdout);
 }
 
@@ -65,6 +66,7 @@ static int parse_double(const char *s, double *out) {
 struct run_rec {
     char scene[32];
     char kind[16];
+    int step;
     char backend[16];
     char unit_name[16];
     char pmu[16];
@@ -100,6 +102,7 @@ static void write_run_json(FILE *fp, const struct run_rec *r) {
     fprintf(fp, "    {\n");
     fprintf(fp, "      \"scene\": "); json_str(fp, r->scene); fprintf(fp, ",\n");
     fprintf(fp, "      \"kind\": "); json_str(fp, r->kind); fprintf(fp, ",\n");
+    fprintf(fp, "      \"step\": %d,\n", r->step);
     fprintf(fp, "      \"backend\": "); json_str(fp, r->backend); fprintf(fp, ",\n");
     fprintf(fp, "      \"skipped\": %s,\n", r->skipped ? "true" : "false");
     if (r->skipped) {
@@ -148,6 +151,7 @@ static void rec_init(struct run_rec *rec, const struct scene *sc, const struct s
     memset(rec, 0, sizeof(*rec));
     snprintf(rec->scene, sizeof(rec->scene), "%s", sc->name);
     snprintf(rec->kind, sizeof(rec->kind), "%s", sc->kind);
+    rec->step = sc->step;
     snprintf(rec->backend, sizeof(rec->backend), "%s", cfg->backend ? cfg->backend : "cpu");
     rec->bind_cpu = cpu;
     rec->n = cfg->n;
@@ -174,8 +178,8 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
         cfg->backend = device_backend_name();
     }
 
-    printf("scene=%s kind=%s backend=%s cpu=%d n=%d c=%d h=%d w=%d iters=%llu warmup=%llu\n",
-           sc->name, sc->kind, cfg->backend, cpu, cfg->n, cfg->c, cfg->h, cfg->w,
+    printf("scene=%s step=%d kind=%s backend=%s cpu=%d n=%d c=%d h=%d w=%d iters=%llu warmup=%llu\n",
+           sc->name, sc->step, sc->kind, cfg->backend, cpu, cfg->n, cfg->c, cfg->h, cfg->w,
            (unsigned long long)cfg->iters, (unsigned long long)cfg->warmup);
 
     if (cfg->warmup > 0) {
@@ -411,8 +415,8 @@ int main(int argc, char **argv) {
         if (device_acquire(cfg.backend, cfg.device_id, derr, sizeof(derr)) != 0) {
             fprintf(stderr, "[error] %s\n", derr[0] ? derr : "no idle NPU/GPU");
             fprintf(stderr,
-                    "[error] h2d/d2h/launch/pipeline not executed. "
-                    "Free a card (util<5%%, no compute process, used mem<1024MB) "
+                    "[error] h2d/d2h/launch/operator not executed. "
+                    "Free a card (util<5%%, no compute process, used mem<10%% of capacity) "
                     "or omit those scenes.\n");
             device_rc = 4;
         }

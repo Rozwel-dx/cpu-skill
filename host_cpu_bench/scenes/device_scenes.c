@@ -149,74 +149,58 @@ int scene_launch(const struct scene_cfg *cfg, struct scene_result *out) {
     return 0;
 }
 
-int scene_pipeline(const struct scene_cfg *cfg, struct scene_result *out) {
+int scene_operator(const struct scene_cfg *cfg, struct scene_result *out) {
     memset(out, 0, sizeof(*out));
-    out->unit_name = "samples";
+    out->unit_name = "ops";
     if (need_device(out) != 0)
         return 0;
     int n = cfg->n, c = cfg->c, h = cfg->h, w = cfg->w;
     if (n < 1 || c < 1 || h < 1 || w < 1)
         return fail_skip(out, "invalid shape");
-    if (device_prepare_launch() != 0)
-        return fail_skip(out, "launch prepare failed (PTX JIT, aclnnAdd, or xpu copy)");
+    size_t nelem = (size_t)n * (size_t)c * (size_t)h * (size_t)w;
+    size_t bytes = nelem * sizeof(float);
+    if (device_prepare_operator(nelem) != 0)
+        return fail_skip(out, "operator prepare failed (Add / xpu copy)");
 
-    size_t elems = (size_t)n * (size_t)c * (size_t)h * (size_t)w;
-    size_t bin = elems * sizeof(float);
-    size_t bout = elems * sizeof(uint16_t);
-    float *in = malloc(bin);
-    uint16_t *nhwc = NULL;
-    void *d = NULL;
-    uint16_t *back = NULL;
-    int pin1 = 0, pin2 = 0;
-    if (!in || device_host_alloc((void **)&nhwc, bout, &pin1) != 0 ||
-        device_malloc(&d, bout) != 0 ||
-        device_host_alloc((void **)&back, bout, &pin2) != 0) {
-        free(in);
-        device_host_free(nhwc, pin1);
-        device_free(d);
-        device_host_free(back, pin2);
-        return fail_skip(out, "pipeline alloc failed");
+    float *ha = NULL, *hb = NULL, *hc = NULL;
+    int p1 = 0, p2 = 0, p3 = 0;
+    if (device_host_alloc((void **)&ha, bytes, &p1) != 0 ||
+        device_host_alloc((void **)&hb, bytes, &p2) != 0 ||
+        device_host_alloc((void **)&hc, bytes, &p3) != 0) {
+        device_host_free(ha, p1);
+        device_host_free(hb, p2);
+        device_host_free(hc, p3);
+        return fail_skip(out, "operator alloc failed");
     }
-    for (size_t i = 0; i < elems; i++)
-        in[i] = (float)((i * 131u) & 0xffffu) * (1.0f / 256.0f);
+    for (size_t i = 0; i < nelem; i++) {
+        ha[i] = (float)((i * 131u) & 0xffffu) * (1.0f / 256.0f);
+        hb[i] = (float)((i * 17u) & 0xffu) * (1.0f / 16.0f);
+    }
 
     uint64_t checksum = 0;
     uint64_t iters = cfg->iters;
     for (uint64_t t = 0; t < iters; t++) {
-        host_nhwc_f32_to_nchw_f16(in, nhwc, n, h, w, c);
-        if (device_h2d(d, nhwc, bout) != 0 || device_sync() != 0) {
-            free(in);
-            device_host_free(nhwc, pin1);
-            device_free(d);
-            device_host_free(back, pin2);
-            return fail_skip(out, "pipeline H2D failed");
+        ha[0] = (float)t;
+        if (device_operator_roundtrip(ha, hb, hc, bytes) != 0) {
+            device_host_free(ha, p1);
+            device_host_free(hb, p2);
+            device_host_free(hc, p3);
+            return fail_skip(out, "operator H2D/Add/D2H failed");
         }
-        if (device_launch_once() != 0 || device_sync() != 0) {
-            free(in);
-            device_host_free(nhwc, pin1);
-            device_free(d);
-            device_host_free(back, pin2);
-            return fail_skip(out, "pipeline launch failed");
-        }
-        if (device_d2h(back, d, bout) != 0 || device_sync() != 0) {
-            free(in);
-            device_host_free(nhwc, pin1);
-            device_free(d);
-            device_host_free(back, pin2);
-            return fail_skip(out, "pipeline D2H failed");
-        }
-        checksum += back[0];
-        checksum += back[elems - 1];
+        uint32_t b0, b1;
+        memcpy(&b0, &hc[0], sizeof(b0));
+        memcpy(&b1, &hc[nelem - 1], sizeof(b1));
+        checksum += b0;
+        checksum += b1;
         checksum += t;
     }
 
     out->iters_done = iters;
-    out->bytes_in = bin * iters;
-    out->units_done = (uint64_t)n * iters;
+    out->bytes_in = bytes * 2ull * iters;
+    out->units_done = iters;
     out->checksum = checksum;
-    free(in);
-    device_host_free(nhwc, pin1);
-    device_free(d);
-    device_host_free(back, pin2);
+    device_host_free(ha, p1);
+    device_host_free(hb, p2);
+    device_host_free(hc, p3);
     return 0;
 }
