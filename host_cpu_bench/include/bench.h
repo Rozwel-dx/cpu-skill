@@ -14,6 +14,7 @@ struct scene_cfg {
     uint64_t warmup;
     int verbose;
     int device_id; /* -1 = first idle card */
+    int cpu;       /* bind CPU / first core of a multi-core range; -1 = no bind */
 };
 
 uint16_t host_f32_to_f16(float f);
@@ -68,6 +69,7 @@ void pmu_close(struct pmu *p);
 
 int scene_preprocess(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_tokenize(const struct scene_cfg *cfg, struct scene_result *out);
+int scene_agent(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_dataloader(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out);

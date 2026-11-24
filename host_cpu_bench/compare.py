@@ -15,8 +15,10 @@ import sys
 from pathlib import Path
 
 
-CPU_KINDS = {"cpu"}
+CPU_KINDS = {"cpu"}          # single-core host scenes
+MT_KINDS = {"mt"}            # multi-core host scene (agent serving)
 MIN_UTIL_FOR_CPU_SCORE = 0.2
+MIN_UTIL_FOR_MT_SCORE = 1.0  # >1 core busy = real multi-core
 
 GLOSSARY = [
     {
@@ -37,7 +39,7 @@ GLOSSARY = [
         "name": "points",
         "role": "score",
         "meaning": "这次对比里的相对分 = 100 × 本机 rate / 本轮最高 rate。",
-        "how": "100 分是本轮该场景最快的 CPU，不是绝对满分。总分是 kind=cpu 且 cpu_util>=0.2 的几何平均。",
+        "how": "100 分是本轮该场景最快的 CPU，不是绝对满分。「单核分」= kind=cpu 且 cpu_util>=0.2 的几何平均；「多核分」= kind=mt 且 cpu_util>=1.0 的几何平均。",
         "not": "换一组对比对象，分数会变。copy/launch/operator 不进 CPU 总分。",
     },
     {
@@ -99,9 +101,9 @@ GLOSSARY = [
     {
         "name": "kind",
         "role": "gate",
-        "meaning": "场景类别：spec / cpu / copy / launch / operator。",
-        "how": "只有 kind=cpu 进入总分。spec 是步骤 1 的 SPEC CPU 2017 基线，单独对比。copy/launch/operator 也按场景单独对比。",
-        "not": "不要把 SPEC 分数、预处理 MB/s 和下发 us 合成一个分。",
+        "meaning": "场景类别：spec / cpu / mt / torch / copy / launch / operator。",
+        "how": "单核场景 kind=cpu 进「单核 CPU 分」，多核场景 kind=mt（agent）进「多核分」，两者分开几何平均。kind=torch 是 torch eager 参照，不进任何总分。spec 是步骤 1 基线单独对比；copy/launch/operator 也按场景单独对比。",
+        "not": "不要把 SPEC 分数、预处理 MB/s、下发 us、以及单核/多核分合成一个数。",
     },
     {
         "name": "step",
@@ -151,6 +153,8 @@ def load_report(path: Path) -> dict:
 
 
 def work_key(run: dict) -> tuple:
+    # Join by scene + shape + iters, not backend: ARM/ascend vs x86/xpu
+    # must still pair for HostBound comparison.
     return (
         run.get("scene"),
         run.get("n"),
@@ -158,7 +162,6 @@ def work_key(run: dict) -> tuple:
         run.get("h"),
         run.get("w"),
         run.get("iters"),
-        run.get("backend"),
     )
 
 
@@ -185,6 +188,15 @@ def counts_for_cpu_score(run: dict) -> bool:
         return False
     util = float(run.get("cpu_util") or 0)
     return util >= MIN_UTIL_FOR_CPU_SCORE
+
+
+def counts_for_mt_score(run: dict) -> bool:
+    if run.get("skipped"):
+        return False
+    if run.get("kind") not in MT_KINDS:
+        return False
+    util = float(run.get("cpu_util") or 0)
+    return util >= MIN_UTIL_FOR_MT_SCORE
 
 
 def geo_mean(xs: list[float]) -> float | None:
@@ -295,6 +307,11 @@ def comment_scene(scene: dict) -> list[str]:
         notes.append(
             "tokenize（step=5）是稳态 BPE，对应 serving / Agent 的 prompt encode，不是词表加载。"
         )
+    elif kind == "mt" and name == "agent":
+        notes.append(
+            "agent（step=5）是并发 serving/agent 微观模型：encode + 内存受限 decode + 共享权重。"
+            "n=worker 线程，cpu_util>1 属正常，看聚合吞吐随核数扩展。"
+        )
     elif kind == "cpu" and name == "dataloader":
         notes.append(
             "dataloader（step=2）是内存态 decode+pad/collate，不含磁盘。cpu_util 应接近 1。"
@@ -327,9 +344,10 @@ def compare(reports: list[dict]) -> dict:
 
     scenes = []
     overall = {rep["label"]: [] for rep in reports}
+    overall_mt = {rep["label"]: [] for rep in reports}
 
     for key in keys:
-        scene, n, c, h, w, iters, backend = key
+        scene, n, c, h, w, iters = key
         rows = []
         rates = []
         for rep in reports:
@@ -340,10 +358,17 @@ def compare(reports: list[dict]) -> dict:
                 if rt is not None:
                     rates.append(rt)
         best = max(rates) if rates else 0.0
+        backends = sorted({
+            str(r.get("backend") or "")
+            for _, r in rows if r and r.get("backend")
+        })
         scene_out = {
             "scene": scene,
             "kind": next((r.get("kind") for _, r in rows if r), ""),
-            "work": {"n": n, "c": c, "h": h, "w": w, "iters": iters, "backend": backend},
+            "work": {
+                "n": n, "c": c, "h": h, "w": w, "iters": iters,
+                "backend": "+".join(backends) if backends else "",
+            },
             "best_rate_mbs": best,
             "cpus": [],
         }
@@ -378,12 +403,15 @@ def compare(reports: list[dict]) -> dict:
             scene_out["cpus"].append(entry)
             if points is not None and counts_for_cpu_score(run):
                 overall[rep["label"]].append(points)
+            if points is not None and counts_for_mt_score(run):
+                overall_mt[rep["label"]].append(points)
         scene_out["comments"] = comment_scene(scene_out)
         scenes.append(scene_out)
 
     totals = []
     for rep in reports:
         g = geo_mean(overall[rep["label"]])
+        gm = geo_mean(overall_mt[rep["label"]])
         totals.append(
             {
                 "label": rep["label"],
@@ -392,6 +420,8 @@ def compare(reports: list[dict]) -> dict:
                 "path": rep.get("_path"),
                 "cpu_points": None if g is None else round(g, 1),
                 "scenes_in_score": len(overall[rep["label"]]),
+                "mt_points": None if gm is None else round(gm, 1),
+                "mt_scenes_in_score": len(overall_mt[rep["label"]]),
                 "idle_check": rep.get("idle_check"),
                 "device_check": rep.get("device_check"),
                 "spec_check": rep.get("spec_check"),
@@ -401,7 +431,8 @@ def compare(reports: list[dict]) -> dict:
     return {
         "schema": "host_cpu_bench/compare/v1",
         "rule": "points = 100 * rate / best_rate_in_this_compare; "
-        "overall = geometric mean of cpu-kind scenes with cpu_util>=0.2; "
+        "single-core score = geometric mean of kind=cpu scenes with cpu_util>=0.2; "
+        "multi-core score = geometric mean of kind=mt scenes with cpu_util>=1.0; "
         "IPC/miss/mhz are explain-only",
         "glossary": GLOSSARY,
         "totals": totals,
@@ -432,8 +463,12 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
         for t in cmp["totals"]:
             pts = t["cpu_points"]
             pts_s = " n/a" if pts is None else f"{pts:5.1f}"
+            mt = t.get("mt_points")
+            mt_s = " n/a" if mt is None else f"{mt:5.1f}"
             print(
-                f"  {pts_s}  {t['label']}  ({t['machine'] or '?'} {t['host'] or ''}  n={t['scenes_in_score']})"
+                f"  cpu={pts_s}  mt={mt_s}  {t['label']}  "
+                f"({t['machine'] or '?'} {t['host'] or ''}  "
+                f"n={t['scenes_in_score']}/{t.get('mt_scenes_in_score', 0)})"
             )
         print()
     else:

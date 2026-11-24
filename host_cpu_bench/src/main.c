@@ -17,7 +17,7 @@ static void usage(void) {
     fputs(
         "usage: host-cpu-bench --scene NAME [options]\n"
         "  --scene NAME       dataloader | h2d | d2h | preprocess | launch |\n"
-        "                     operator | tokenize | all\n"
+        "                     operator | tokenize | agent | all\n"
         "                     (speccpu is step 1; run it through ./run.sh)\n"
         "  --backend NAME     cpu | auto | ascend | cuda | xpu   (default cpu; device scenes treat cpu as auto)\n"
         "  --device N         only this GPU/NPU id (default -1 = first idle card)\n"
@@ -164,8 +164,10 @@ static void rec_init(struct run_rec *rec, const struct scene *sc, const struct s
 static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struct run_rec *rec) {
     struct scene_cfg warm_cfg = *cfg;
     struct scene_result warm = {0}, timed = {0};
+    cfg->cpu = cpu;
     rec_init(rec, sc, cfg, cpu);
 
+    const char *resolved_backend = cfg->backend;
     if (scene_uses_device(sc)) {
         if (!device_ready()) {
             rec->skipped = 1;
@@ -174,12 +176,12 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
             printf("result scene=%s skipped=1 reason=%s\n", sc->name, rec->skip_reason);
             return 4;
         }
-        snprintf(rec->backend, sizeof(rec->backend), "%s", device_backend_name());
-        cfg->backend = device_backend_name();
+        resolved_backend = device_backend_name();
+        snprintf(rec->backend, sizeof(rec->backend), "%s", resolved_backend);
     }
 
     printf("scene=%s step=%d kind=%s backend=%s cpu=%d n=%d c=%d h=%d w=%d iters=%llu warmup=%llu\n",
-           sc->name, sc->step, sc->kind, cfg->backend, cpu, cfg->n, cfg->c, cfg->h, cfg->w,
+           sc->name, sc->step, sc->kind, resolved_backend, cpu, cfg->n, cfg->c, cfg->h, cfg->w,
            (unsigned long long)cfg->iters, (unsigned long long)cfg->warmup);
 
     if (cfg->warmup > 0) {

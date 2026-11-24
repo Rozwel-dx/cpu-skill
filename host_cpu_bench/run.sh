@@ -37,7 +37,7 @@ usage() {
 usage: ./run.sh <command> [args]
 
   run           绑核压测并可选落盘 JSON
-  spec-install  交互安装 SPEC CPU 2017（需自备许可 ISO 或 SPEC 下载 URL）
+  torch         真实 torch eager 小算子/拷贝（框架开销，CPU + 设备可选）
   report        解读一份 JSON（不打相对分）
   compare       两份及以上 JSON 对比打分 + 点评
   glossary      指标含义（初次使用）
@@ -60,7 +60,7 @@ cmd_run() {
   local SCENE="dataloader" BACKEND="cpu" CPU="0" ITERS="20" WARMUP="1"
   local N=8 C=64 H=128 W=128 MARCH=""
   local OUT="" LABEL=""
-  local SPEC_SIZE="test" SPEC_SUITE="intspeed" SPEC_ROOT="" SPEC_ISO=""
+  local SPEC_SIZE="test" SPEC_SUITE="intspeed" SPEC_ROOT=""
   local SPEC_ITERS="1" SPEC_COPIES="1"
   local EXTRA=()
   while [[ $# -gt 0 ]]; do
@@ -83,7 +83,6 @@ cmd_run() {
       --spec-size) SPEC_SIZE="$2"; shift 2;;
       --spec-suite) SPEC_SUITE="$2"; shift 2;;
       --spec-root) SPEC_ROOT="$2"; shift 2;;
-      --spec-iso) SPEC_ISO="$2"; shift 2;;
       --spec-iters) SPEC_ITERS="$2"; shift 2;;
       --spec-copies) SPEC_COPIES="$2"; shift 2;;
       --list) EXTRA+=(--list); shift;;
@@ -118,7 +117,6 @@ cmd_run() {
     local SPEC_ARGS=(--suite "$SPEC_SUITE" --size "$SPEC_SIZE" --iters "$SPEC_ITERS" --copies "$SPEC_COPIES" --out "$SPEC_JSON")
     [[ -n "$LABEL" ]] && SPEC_ARGS+=(--label "$LABEL")
     [[ -n "$SPEC_ROOT" ]] && SPEC_ARGS+=(--root "$SPEC_ROOT")
-    [[ -n "$SPEC_ISO" ]] && SPEC_ARGS+=(--iso "$SPEC_ISO")
     [[ "$SCENE" == all ]] && SPEC_ARGS+=(--allow-skip)
     echo "cmd: python speccpu.py ${SPEC_ARGS[*]}"
     set +e
@@ -195,7 +193,7 @@ fi
 
 case "$SUB" in
   run) cmd_run "$@";;
-  spec-install) py speccpu.py --install "$@";;
+  torch) py torch_ops.py "$@";;
   report) py compare.py report "$@";;
   compare) py compare.py compare "$@";;
   glossary) py compare.py glossary "$@";;

@@ -22,6 +22,8 @@ static const struct scene SCENES[] = {
      "full Add: H2D inputs -> device Add -> D2H output", scene_operator},
     {"tokenize", "cpu", 5,
      "steady-state BPE encode (serving / agent prompt path)", scene_tokenize},
+    {"agent", "mt", 5,
+     "multi-core serving/agent micro-model: encode + memory-bound decode on dedicated cores", scene_agent},
     {NULL, NULL, 0, NULL, NULL},
 };
 

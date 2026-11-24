@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -O3 -std=c11 -Wall -Wextra
 CPPFLAGS += -Iinclude
 LDFLAGS ?=
-LDLIBS += -ldl
+LDLIBS += -ldl -pthread
 # Fair default: no -march=native. Pass MARCH=native to let each CPU use its ISA.
 ifneq ($(MARCH),)
 CFLAGS += -march=$(MARCH)
@@ -15,8 +15,10 @@ SRC = \
 	src/hostinfo.c \
 	src/registry.c \
 	src/device.c \
+	src/bpe.c \
 	scenes/preprocess.c \
 	scenes/tokenize.c \
+	scenes/agent.c \
 	scenes/dataloader.c \
 	scenes/device_scenes.c
 

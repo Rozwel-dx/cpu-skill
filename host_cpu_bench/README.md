@@ -7,13 +7,14 @@
 
 | 步骤 | 用例 | kind | 说明 |
 |---|---|---|---|
-| 1 | `speccpu` | `spec` | 检测到安装则直接跑；否则用本机已有的许可 ISO/tar 安装后再跑 |
+| 1 | `speccpu` | `spec` | 环境上已安装才跑（`source shrc && runcpu`）；没有就跳过 |
 | 2 | `dataloader` | `cpu` | 内存态 decode + pad/collate |
 | 3 | `h2d` / `d2h` | `copy` | 真实 Host↔设备拷贝 |
 | 4 | `preprocess` | `cpu` | layout + 类型转换 |
 | 4 | `launch` | `launch` | 极小 Add 的下发开销 |
 | 4 | `operator` | `operator` | **完整算子**：H2D 输入 → 设备 Add → D2H。不是把其它场景串行拼一遍 |
-| 5 | `tokenize` | `cpu` | 稳态分词，对应 serving / Agent 的 prompt encode |
+| 5 | `tokenize` | `cpu` | 稳态分词（单核），serving / Agent 的 prompt encode |
+| 5 | `agent` | `mt` | **多核 serving 微观模型**：encode + 内存受限 decode + 共享权重，看吞吐随核数扩展 |
 
 插卡场景走真实 `cudaMemcpy` / `aclrtMemcpy` / `xpu_memcpy`（或 Level Zero）和 Add。  
 **没有空闲卡就退出码 4**，不用 CPU `memcpy` 冒充。空闲 = 计算占用 <5%、无 compute 进程、已用显存 < 容量 10%。  
@@ -35,8 +36,11 @@ GPU：有 `nvidia-smi` 用 NVIDIA，否则 `xpu-smi`。NPU：`npu-smi`。
 
 **分数只看完成速率**（`rate_mbs`，没有则用 `1/seconds`）。  
 `ipc` / `miss_rate` / `mhz` / `cpu_util` 只解释，不进总分。  
-CPU 总分：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / preprocess / tokenize）。  
-`h2d`/`d2h`/`launch`/`operator` 各自对比，不和 CPU 合成一个分。
+**单核 CPU 总分**：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / preprocess / tokenize）。  
+**多核 CPU 总分**：`kind=mt` 且 `cpu_util>=1.0` 的几何平均（agent），**与单核分开**，不混一个数。  
+`h2d`/`d2h`/`launch`/`operator` 各自对比，不和 CPU 合成一个分。**
+
+`torch` 子命令额外测真实 torch eager 的小算子/拷贝，作为 `launch`/`operator` 里被刻意省略掉的框架开销参照（见 §2.10）。`
 
 两边必须相同：`--scene`、`--n --c --h --w`、`--iters`。`--cpu` 用各自空闲物理核。  
 `--native` 要么两边都开，要么都不开。
@@ -48,7 +52,7 @@ CPU 总分：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / prepr
 | 子命令 | 做什么 |
 |---|---|
 | `run` | 编译、绑核、闲核检查、压测，可选把 JSON 落到 `--out` |
-| `spec-install` | 交互安装 SPEC CPU 2017：确认许可 → 安装目录 → 本地 ISO 或 SPEC 客户下载 URL |
+| `torch` | 真实 torch eager 小算子/拷贝开销（框架开销，`launch`/`operator` 的参照），需 torch 已安装 |
 | `report` | 读 **一份** JSON：打印绝对值 + 指标含义 + 点评，**不打相对分** |
 | `compare` | 两份及以上 JSON：每场景 0–100 分 + 总分 + 点评 |
 | `glossary` | 只打印指标含义 |
@@ -62,9 +66,8 @@ CPU 总分：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / prepr
 | `--scene NAME` | 必填 | 场景名，或 `all`（步骤 2–5：dataloader / h2d / d2h / preprocess / launch / operator / tokenize。`speccpu` 暂不纳入，需单独 `--scene speccpu`） |
 | `--spec-size` | `test` | SPEC 工作量：`test` / `train` / `ref`。`test` 只验证安装和相对快慢，不是发表分 |
 | `--spec-suite` | `intspeed` | `intspeed`（单核，默认）/ `fpspeed` / `intrate` / `fprate` |
-| `--spec-root` | 自动 | 已安装的 SPEC 树。也可用环境变量 `SPEC_CPU2017_ROOT` |
-| `--spec-iso` | 自动 | 许可 ISO/tar 路径。也可用 `SPEC_CPU2017_ISO` |
-| `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程 |
+| `--spec-root` | 自动 | 已安装的 SPEC 工作目录（含 `bin/runcpu` 和 `shrc`）。也可用环境变量 `SPEC_CPU2017_ROOT`。没找到时跳过 |
+| `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程。**`agent` 场景里 `--cpu` 是 worker 线程的起始核** |
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
 | `--n --c --h --w` | `8 64 128 128` | 工作量。预处理是 NHWC 形状；其它场景有各自解释，见下表。对比时必须一致 |
@@ -83,6 +86,7 @@ CPU 总分：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / prepr
 ## 2. 场景
 
 `kind=cpu`：不占卡，同一份 C 在 x86/ARM 上比。  
+`kind=mt`：多核场景（agent），同样不占卡、跨 x86/ARM 比。  
 `kind=copy` / `launch` / `operator`：必须有空闲卡。  
 形状参数对每个场景含义不同，CLI 仍用 `--n --c --h --w`，默认 `8 64 128 128`。
 
@@ -92,26 +96,19 @@ CPU 总分：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / prepr
 
 **测什么：** SPEC CPU 2017 硬件基线。默认 `intspeed`（单拷贝，和本工具其它单核场景同一思路）。不与 Host 路径的 `rate_mbs` 合成总分。
 
-**怎么测：** 目前 **不进 `--scene all`**。有许可 ISO 后再单独跑 `./run.sh spec-install` 和 `./run.sh run --scene speccpu`。
-
-1. 已安装（`bin/runcpu` + `shrc`，或 `SPEC` / `SPEC_CPU2017_ROOT`）→ 直接 `runcpu`。
-2. 未安装但本机有许可介质（`cpu2017*.iso` / tar，或 `SPEC_CPU2017_ISO`）→ 装到 `/home/s30027115/cpu2017`（可用 `--spec-root` 改）再跑。
-3. 都没有 → skip，退出码 5。`--scene all` 不含这一步。
-
-ISO **只能从 SPEC 购买后下载**，没有公开免费地址：
-
-- 产品页：https://www.spec.org/cpu2017/
-- 订购：https://www.spec.org/order/ （SPEC CPU 2017 V1.1.9；商业约 $1000，高校/非营利有折扣）
-
-买到后交互安装（会问安装目录；给本地 ISO 路径，或你从 SPEC 客户区复制的下载 URL）：
+**怎么测：** **只跑环境上已装好的 SPEC**，不安装、不用 ISO。你提供一个工作目录（含 `bin/runcpu` 和 `shrc`），脚本 `source shrc` 后直接 `runcpu`：
 
 ```bash
-./run.sh spec-install
-# 非交互：已有 ISO
-./run.sh spec-install --root /home/s30027115/cpu2017 --iso /home/s30027115/cpu2017.iso --yes
+# 有工作目录就显式给（skill 会先问你工作目录）
+./run.sh run --scene speccpu --spec-root /home/s30027115/cpu2017 --size test --label w24 --out w24-spec.json
+# 或用环境变量
+export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
+./run.sh run --scene speccpu --size test --label w24 --out w24-spec.json
 ```
 
-本工具 **不会去网盘/镜像站抓未授权副本**。默认安装目录 `/home/s30027115/cpu2017`。
+查找顺序：`--spec-root` → `SPEC_CPU2017_ROOT` / `SPEC` 环境变量 → `PATH` 上的 `runcpu` → 几个默认目录。都没有就 **skip，退出码 5**（`--scene all` 不含这一步，`--allow-skip` 时退出 0）。
+
+执行等价于 `cd $SPEC && source ./shrc && runcpu --config=host_cpu_bench.cfg --action=run --tune=base --size=<size> --iterations=1 --noreportable <suite>`；脚本会从 `config/` 里的 `Example-gcc-linux-<arch>.cfg` 生成一份 `host_cpu_bench.cfg`（`reportable=0`，非发表用）。
 
 默认 `--spec-size test`、`--spec-iters 1`，用来确认工具链和做同 size 的相对对比。正式分数用 `--spec-size ref`（整套 intspeed 往往数小时）。
 
@@ -189,9 +186,31 @@ ISO **只能从 SPEC 购买后下载**，没有公开免费地址：
 
 **报什么：** `rate_mbs`（语料字节 / 墙钟）、`units_s`（tokens/s）。
 
-**为什么放在第 5 步：** 预训练若已离线分词，热路径可以忽略；在线推理和 Agent 多轮则反复 tokenize。当前实现仍是单核稳态 encode；多核并发 / 多轮对话是后续扩展，不是 `tokenizer_init` 冷启动。
+**为什么放在第 5 步：** 预训练若已离线分词，热路径可以忽略；在线推理和 Agent 多轮则反复 tokenize。这里是单核稳态 encode；多核并发看 §2.9 `agent`。
 
 **形状：** `n` 文档数；每文档字节 = `h*w`；`c` 未用。
+
+### 2.9 `agent`（step=5，kind=mt）
+
+**测什么：** **多核** CPU 能力，用「并发 serving / agent 对话」的微观模型。每个 worker 线程是一个会话，每轮做主机侧真实会做的事：① BPE encode 自己的 prompt（compute-bound）；② decode `c` 步，每步把**共享只读权重**整个流式读一遍（memory-bound，模拟逐 token 读全模型）；③ 把 K/V 写进**本会话**的 cache（无锁，真实 serving 里各会话 KV 独立）。所有会话并发读同一份权重，共享 L3/DRAM 带宽就是真实的多会话瓶颈——不是人为加的锁。
+
+**怎么测：** 起 `n` 个 worker 线程，线程绑定到 `--cpu .. --cpu+n-1`（`--cpu -1` 不绑）。`c` = 每轮 decode 步数，`h*w` = prompt 字节数；权重 = `n*c*h*w` 个 float（默认 ~33.5MB，超过 L3 后就是 DRAM-bound 的 decode）。计时是整段 `pthread_create` → 全 join。
+
+**报什么：** `rate_mbs`（聚合权重流式读字节 / 墙钟，即聚合 decode 带宽）、`units_s`（tokens/s）。`cpu_util` >1 是正常（多核都在跑）。看扩展把 `--n` 从 1 扫到物理核数画 `rate_mbs` 曲线；`tokenize`（§2.8）是同工作量的单核 encode 参照。
+
+**为什么容易 HostBound：** 并发 serving/Agent 时，每轮都重新 encode prompt（含历史）+ 逐 token decode，decode 又是吃内存带宽的活；核数不够或共享权重把带宽/缓存打满，所有会话一起变慢。这个场景把「单核 encode 快不快」和「多核 decode 带宽能不能线性扩展」分开测。
+
+**形状：** `n` 会话数（线程）；`c` 每轮 decode 步数；`h*w` = prompt 字节数。
+
+### 2.10 `torch`（step=4 的框架开销参照，可选）
+
+`launch`/`operator` 用 C 直接调 runtime，测到的是**下发/往返的下限**，刻意不含 Python 解释器、框架 dispatch 和算子调度。`./run.sh torch` 用真实 PyTorch eager 补齐这块：
+
+```bash
+./run.sh torch --label w24 --out w24-torch.json
+```
+
+产出场景：`torch-cpu-op`（CPU 小算子 eager，us/op，kind=torch）、`torch-dev-op`（设备小算子 eager，kind=operator）、`torch-dev-h2d` / `torch-dev-d2h`（设备张量拷贝，kind=copy）。有 `torch` 且设备后端（cuda/xpu/npu）可用就跑设备部分，否则只有 CPU 部分。这些也走 `report`/`compare`，但 `kind=torch` 不进任何总分，只做逐场景参照；`operator`/`copy` 因场景名不同（`torch-dev-*`）也不会和 C 场景的 `operator`/`h2d`/`d2h` 混。
 
 不单独做的项（刻意合并或排除）：
 
