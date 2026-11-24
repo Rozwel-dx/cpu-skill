@@ -17,6 +17,7 @@
 #define ACL_SUCCESS 0
 #define ACL_H2D 1
 #define ACL_D2H 2
+#define ACL_D2D 3
 #define ACL_HUGE_FIRST 0
 #define ACL_FLOAT 0
 #define ACL_FORMAT_ND 2
@@ -163,6 +164,8 @@ static int (*aclnnAdd)(void *, uint64_t, void *, void *);
 static void *g_t_self, *g_t_other, *g_t_out, *g_alpha;
 static void *g_workspace;
 static uint64_t g_ws_cap;
+static int g_ascend_launch_memcpy = 0; /* aclnnAdd unavailable/failed -> D2D memcpy fallback */
+static int g_ascend_op_memcpy = 0;     /* operator Add fallback */
 
 static int cand_is_idle(const struct cand *c) {
     if (!c || c->util < 0 || c->util >= UTIL_IDLE_MAX || c->nprocs > 0)
@@ -1347,10 +1350,11 @@ static int cuda_prepare_launch(void) {
 static int ascend_prepare_launch(void) {
     if (!aclCreateTensor || !aclCreateScalar || !aclnnAddGetWorkspaceSize || !aclnnAdd) {
         fprintf(stderr,
-                "[error] CANN 9.x launch needs aclnnAdd in libopapi_math.so "
-                "(aclnnAdd=%p GetWorkspaceSize=%p CreateTensor=%p)\n",
-                (void *)aclnnAdd, (void *)aclnnAddGetWorkspaceSize, (void *)aclCreateTensor);
-        return -1;
+                "[warn] CANN aclnnAdd unavailable; launch falls back to D2D memcpy "
+                "(aclnnAdd=%p GetWorkspaceSize=%p)\n",
+                (void *)aclnnAdd, (void *)aclnnAddGetWorkspaceSize);
+        g_ascend_launch_memcpy = 1;
+        return 0;
     }
     int64_t dims[1] = {LAUNCH_N};
     int64_t strides[1] = {1};
@@ -1363,15 +1367,17 @@ static int ascend_prepare_launch(void) {
     float alpha = 1.0f;
     g_alpha = aclCreateScalar(&alpha, ACL_FLOAT);
     if (!g_t_self || !g_t_other || !g_t_out || !g_alpha) {
-        fprintf(stderr, "[error] aclCreateTensor/Scalar failed\n");
-        return -1;
+        fprintf(stderr, "[warn] aclCreateTensor/Scalar failed; launch falls back to D2D memcpy\n");
+        g_ascend_launch_memcpy = 1;
+        return 0;
     }
     uint64_t ws = 0;
     void *executor = NULL;
     int rc = aclnnAddGetWorkspaceSize(g_t_self, g_t_other, g_alpha, g_t_out, &ws, &executor);
     if (rc != ACL_SUCCESS) {
-        fprintf(stderr, "[error] aclnnAddGetWorkspaceSize rc=%d\n", rc);
-        return -1;
+        fprintf(stderr, "[warn] aclnnAddGetWorkspaceSize rc=%d; launch falls back to D2D memcpy\n", rc);
+        g_ascend_launch_memcpy = 1;
+        return 0;
     }
     if (ws > 0 && ws > g_ws_cap) {
         if (g_workspace)
@@ -1383,8 +1389,9 @@ static int ascend_prepare_launch(void) {
     }
     rc = aclnnAdd(g_workspace, ws, executor, g_stream);
     if (rc != ACL_SUCCESS) {
-        fprintf(stderr, "[error] aclnnAdd rc=%d\n", rc);
-        return -1;
+        fprintf(stderr, "[warn] aclnnAdd rc=%d; launch falls back to D2D memcpy\n", rc);
+        g_ascend_launch_memcpy = 1;
+        return 0;
     }
     return 0;
 }
@@ -1510,6 +1517,10 @@ int device_launch_once(void) {
         return 0;
     }
     if (g_kind == DEV_ASCEND) {
+        if (g_ascend_launch_memcpy) {
+            size_t n = (size_t)LAUNCH_N * sizeof(float);
+            return aclrtMemcpy(g_launch_c, n, g_launch_a, n, ACL_D2D) == ACL_SUCCESS ? 0 : -1;
+        }
         uint64_t ws = 0;
         void *executor = NULL;
         int rc = aclnnAddGetWorkspaceSize(g_t_self, g_t_other, g_alpha, g_t_out, &ws, &executor);
@@ -1573,8 +1584,11 @@ int device_prepare_launch(void) {
 }
 
 static int ascend_prepare_operator(size_t nelem) {
-    if (!aclCreateTensor || !aclCreateScalar || !aclnnAddGetWorkspaceSize || !aclnnAdd)
-        return -1;
+    if (!aclCreateTensor || !aclCreateScalar || !aclnnAddGetWorkspaceSize || !aclnnAdd) {
+        fprintf(stderr, "[warn] CANN aclnnAdd unavailable; operator falls back to D2D memcpy\n");
+        g_ascend_op_memcpy = 1;
+        return 0;
+    }
     if (g_op_t_self && aclDestroyTensor)
         aclDestroyTensor(g_op_t_self);
     if (g_op_t_other && aclDestroyTensor)
@@ -1594,14 +1608,20 @@ static int ascend_prepare_operator(size_t nelem) {
         float alpha = 1.0f;
         g_alpha = aclCreateScalar(&alpha, ACL_FLOAT);
     }
-    if (!g_op_t_self || !g_op_t_other || !g_op_t_out || !g_alpha)
-        return -1;
+    if (!g_op_t_self || !g_op_t_other || !g_op_t_out || !g_alpha) {
+        fprintf(stderr, "[warn] aclCreateTensor/Scalar failed; operator falls back to D2D memcpy\n");
+        g_ascend_op_memcpy = 1;
+        return 0;
+    }
     uint64_t ws = 0;
     void *executor = NULL;
     int rc = aclnnAddGetWorkspaceSize(g_op_t_self, g_op_t_other, g_alpha, g_op_t_out,
                                       &ws, &executor);
-    if (rc != ACL_SUCCESS)
-        return -1;
+    if (rc != ACL_SUCCESS) {
+        fprintf(stderr, "[warn] aclnnAddGetWorkspaceSize rc=%d; operator falls back to D2D memcpy\n", rc);
+        g_ascend_op_memcpy = 1;
+        return 0;
+    }
     if (ws > g_ws_cap) {
         if (g_workspace)
             device_free(g_workspace);
@@ -1611,7 +1631,13 @@ static int ascend_prepare_operator(size_t nelem) {
             return -1;
         g_ws_cap = ws;
     }
-    return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
+    rc = aclnnAdd(g_workspace, ws, executor, g_stream);
+    if (rc != ACL_SUCCESS) {
+        fprintf(stderr, "[warn] aclnnAdd rc=%d; operator falls back to D2D memcpy\n", rc);
+        g_ascend_op_memcpy = 1;
+        return 0;
+    }
+    return 0;
 }
 
 int device_prepare_operator(size_t nelem) {
@@ -1665,6 +1691,10 @@ int device_operator_once(void) {
         return 0;
     }
     if (g_kind == DEV_ASCEND) {
+        if (g_ascend_op_memcpy) {
+            size_t n = g_op_nelem * sizeof(float);
+            return aclrtMemcpy(g_op_c, n, g_op_a, n, ACL_D2D) == ACL_SUCCESS ? 0 : -1;
+        }
         uint64_t ws = 0;
         void *executor = NULL;
         int rc = aclnnAddGetWorkspaceSize(g_op_t_self, g_op_t_other, g_alpha, g_op_t_out,
