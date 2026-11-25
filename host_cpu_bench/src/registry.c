@@ -39,7 +39,7 @@ const struct scene *scene_find(const char *name) {
 
 void scene_list(void) {
     fputs("scenes:\n", stdout);
-    fputs("  step=1  speccpu          kind=spec      deferred (licensed ISO; not in --scene all)\n",
+    fputs("  step=1  speccpu          kind=spec      source shrc + runcpu on installed SPEC (not in --scene all)\n",
           stdout);
     for (int i = 0; SCENES[i].name; i++) {
         printf("  step=%d  %-16s kind=%-8s  %s\n",
