@@ -334,6 +334,37 @@ def merge_reports(spec_path: Path, bench_path: Path, out_path: Path) -> None:
     log(f"merged {spec_path} + {bench_path} -> {out_path}")
 
 
+# Build-time tools each suite needs, so we can warn up front which benchmarks
+# would fail to compile (CE) if a tool is missing.
+# (tool, suites, archs-or-None, why)
+DEP_TABLE = [
+    ("gcc", ("intspeed", "intrate", "fpspeed", "fprate"), None, "C benchmarks"),
+    ("g++", ("intspeed", "intrate", "fpspeed", "fprate"), None,
+     "C++ benchmarks (620.omnetpp_s, 623.xalancbmk_s, 631.deepsjeng_s, 641.leela_s, ...)"),
+    ("gfortran", ("intspeed", "intrate", "fpspeed", "fprate"), None,
+     "Fortran benchmarks (648.exchange2_s, and most of the fp suite)"),
+    ("nasm", ("intspeed", "intrate"), ("x86_64", "amd64"),
+     "625.x264_s assembly"),
+]
+
+
+def check_deps(suite: str, arch: str) -> None:
+    missing = []
+    for tool, suites, archs, why in DEP_TABLE:
+        if suites and suite not in suites:
+            continue
+        if archs and arch not in archs:
+            continue
+        if not shutil.which(tool):
+            missing.append("  - %-8s %s" % (tool, why))
+    if missing:
+        log("missing build dependencies for suite=%s arch=%s:" % (suite, arch))
+        for m in missing:
+            log(m)
+        log("install them, otherwise those benchmarks fail to compile (CE) and "
+            "the SPEC score will be incomplete")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -361,11 +392,7 @@ def main() -> int:
         merge_reports(Path(args.merge[0]), Path(args.merge[1]), out)
         return 0
 
-    for exe in ("gcc", "g++"):
-        if not shutil.which(exe):
-            log(f"missing {exe}; SPEC compile will fail")
-    if args.suite in ("fpspeed", "fprate") and not shutil.which("gfortran"):
-        log("gfortran not on PATH; Fortran benches may fail")
+    check_deps(args.suite, machine())
 
     root, spec_check = ensure_root(args.root or None, args.allow_skip)
     label = args.label
