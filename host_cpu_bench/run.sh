@@ -130,7 +130,25 @@ cmd_run() {
 
   if [[ "$want_c" == 1 ]]; then
     source_cann
+
+    # Rebuild if the toolchain/environment changed (e.g. compiled on the host,
+    # then run inside a container with a different glibc). `make` alone only
+    # looks at file timestamps, so it would silently reuse a stale binary.
+    # NOTE: avoid `... | head -n1` here — with `set -euo pipefail` the writer
+    # gets SIGPIPE and the script would exit 141.
+    local GCCV=""
+    GCCV="$(gcc -dumpfullversion 2>/dev/null || gcc -dumpversion 2>/dev/null || echo unknown)"
+    local LDD_FULL=""
+    LDD_FULL="$(ldd --version 2>/dev/null || true)"
+    local LIBCV="${LDD_FULL%%$'\n'*}"
+    LIBCV="${LIBCV:-unknown}"
+    local STAMP="gcc=${GCCV}|libc=${LIBCV}|MARCH=${MARCH}"
+    if [[ -f .build-stamp ]] && [[ "$(cat .build-stamp 2>/dev/null)" != "$STAMP" ]]; then
+      echo "build env changed; clean rebuild"
+      make -s clean
+    fi
     make -s MARCH="$MARCH"
+    printf '%s\n' "$STAMP" > .build-stamp
 
     local BIND=(env)
     if [[ "$CPU" != -1 ]] && command -v numactl >/dev/null 2>&1 && numactl --show >/dev/null 2>&1; then

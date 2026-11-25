@@ -2,3 +2,4 @@
 host-cpu-bench
 __pycache__/
 *.pyc
+.build-stamp
