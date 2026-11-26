@@ -138,6 +138,14 @@ def prepare_config(root: Path) -> str:
     text = re.sub(r"%define\s+gcc_dir\s+\S+", f"%define gcc_dir {prefix}", text, count=1)
     if "%define gcc_dir" not in text:
         text = f"%define gcc_dir {prefix}\n" + text
+    # GCC 10+ defaults to -fno-common; SPEC's 625.x264_s (ldecod_s) declares
+    # `cfgparams` in a header (not extern), so it fails to link with
+    # "multiple definition of `cfgparams'". -fcommon restores the pre-GCC-10
+    # behavior and is the SPEC-recommended workaround.
+    if re.search(r"(?m)^\s*EXTRA_COPTIMIZE\s*=", text):
+        text = re.sub(r"(?m)(^\s*EXTRA_COPTIMIZE\s*=.*)$", r"\1 -fcommon", text)
+    else:
+        text += "\nEXTRA_COPTIMIZE = -fcommon\n"
     extra = f"""
 # host_cpu_bench overrides: not a SPEC publication run
 default:
