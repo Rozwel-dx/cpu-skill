@@ -348,7 +348,8 @@ DEP_TABLE = [
 ]
 
 
-def check_deps(suite: str, arch: str) -> None:
+def check_deps(suite: str, arch: str) -> list:
+    """Return [(tool, why), ...] for missing required build tools."""
     missing = []
     for tool, suites, archs, why in DEP_TABLE:
         if suites and suite not in suites:
@@ -356,13 +357,8 @@ def check_deps(suite: str, arch: str) -> None:
         if archs and arch not in archs:
             continue
         if not shutil.which(tool):
-            missing.append("  - %-8s %s" % (tool, why))
-    if missing:
-        log("missing build dependencies for suite=%s arch=%s:" % (suite, arch))
-        for m in missing:
-            log(m)
-        log("install them, otherwise those benchmarks fail to compile (CE) and "
-            "the SPEC score will be incomplete")
+            missing.append((tool, why))
+    return missing
 
 
 def main() -> int:
@@ -392,7 +388,21 @@ def main() -> int:
         merge_reports(Path(args.merge[0]), Path(args.merge[1]), out)
         return 0
 
-    check_deps(args.suite, machine())
+    arch = machine()
+    missing = check_deps(args.suite, arch)
+    if missing:
+        # Fail fast: running SPEC with a missing tool would waste time compiling
+        # and then produce an unusable (incomplete) score.
+        for tool, why in missing:
+            log(f"missing build dependency: {tool}  ({why})")
+        reason = "missing build deps: " + ", ".join(f"{t}({w})" for t, w in missing)
+        log("install them and re-run, otherwise those benchmarks fail to compile (CE) "
+            "and the SPEC score is unusable.")
+        if args.out:
+            rec = build_run(None, True, reason, args)
+            write_report(args.out, args.label, {"action": "missing-deps"}, rec)
+        print(f"result scene=speccpu kind=spec step=1 skipped=1 reason={reason}")
+        return 6
 
     root, spec_check = ensure_root(args.root or None, args.allow_skip)
     label = args.label

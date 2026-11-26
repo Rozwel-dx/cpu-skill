@@ -108,6 +108,8 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 查找顺序：`--spec-root` → `SPEC_CPU2017_ROOT` / `SPEC` 环境变量 → `PATH` 上的 `runcpu` → 几个默认目录。都没有就 **skip，退出码 5**（`--scene all` 不含这一步，`--allow-skip` 时退出 0）。
 
+开跑前先做**编译依赖预检**：按套件+架构检查 `gcc`/`g++`/`gfortran`/`nasm`（`nasm` 仅在 x86_64 的 int 套件查）。缺依赖会**直接退出码 6、不跑 runcpu**（否则会白等几百秒编译、再得到一份缺项的废分数）。
+
 执行等价于 `cd $SPEC && source ./shrc && runcpu --config=host_cpu_bench.cfg --action=run --tune=base --size=<size> --iterations=1 --noreportable <suite>`；脚本会从 `config/` 里的 `Example-gcc-linux-<arch>.cfg` 生成一份 `host_cpu_bench.cfg`（`reportable=0`，非发表用）。
 
 默认 `--spec-size test`、`--spec-iters 1`，用来确认工具链和做同 size 的相对对比。正式分数用 `--spec-size ref`（整套 intspeed 往往数小时）。
