@@ -36,23 +36,48 @@ usage() {
   cat <<'EOF'
 usage: ./run.sh <command> [args]
 
-  run           绑核压测并可选落盘 JSON
-  torch         真实 torch eager 小算子/拷贝（框架开销，CPU + 设备可选）
-  report        解读一份 JSON（不打相对分）
-  compare       两份及以上 JSON 对比打分 + 点评
-  glossary      指标含义（初次使用）
-  list          列出压测场景
-  help          本帮助
+Commands:
+  run            编译 + 绑核 + 压测，可选落盘 JSON (--out)
+  torch          真实 torch eager 小算子/拷贝开销（CPU + 设备若在）
+  report FILE    解读一份 JSON（不打相对分）
+  compare A B..  两份及以上 JSON 对比打分 + 点评
+  glossary       指标含义（初次使用）
+  list           列出压测场景
+  help           本帮助
 
-examples:
+Scenes (--scene):
+  speccpu | dataloader | h2d | d2h | preprocess | launch | operator | tokenize | agent | all
+  （all = 步骤 2-5 的 8 个 C 场景；speccpu 需单独 --scene speccpu）
+
+run 通用参数:
+  --scene NAME     场景名或 all
+  --backend NAME   cpu | auto | cuda | xpu | ascend   (设备场景把 cpu 当 auto)
+  --device N       只用这张卡 (默认 -1 = 第一张空闲卡)
+  --cpu N          绑这个逻辑核 (默认 0；-1 不绑；agent 里是 worker 起始核)
+  --iters N        计时内迭代次数 (默认 20)
+  --warmup N       计时前预热轮数 (默认 1)
+  --n --c --h --w  形状 (默认 8 64 128 128；各场景含义见 README)
+  --native         用 -march=native 编译 (对比双方要同开同关)
+  --busy-pct N     开跑前该核占用超过 N% 就告警 (默认 5)
+  --fail-if-busy   告警时退出码 3，不压测
+  --out FILE       落盘 JSON（report/compare 的输入）
+  --label NAME     JSON 里的显示名 (默认主机名)
+
+SPEC CPU 2017 (步骤 1，仅 --scene speccpu 用):
+  --spec-root DIR  已安装的 SPEC 目录（含 bin/runcpu + shrc），或用环境变量 SPEC_CPU2017_ROOT
+  --spec-size S    test | train | ref   (默认 test；ref 是正式分，耗时数小时)
+  --spec-suite S   intspeed | fpspeed | intrate | fprate   (默认 intspeed 单核)
+  --spec-iters N   runcpu 迭代次数 (默认 1)
+  --spec-copies N  多拷贝数，仅 *rate 套件用 (默认 1)
+
+torch 参数:  --label NAME  --out FILE  --iters N
+
+Examples:
   ./run.sh run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
-  ./run.sh run --scene dataloader --cpu 0 --iters 20 --label w24 --out w24-dl.json
-  ./run.sh run --scene h2d --backend auto --cpu 0 --iters 20 --label w24 --out w24-h2d.json
-  ./run.sh run --scene operator --backend auto --cpu 0 --iters 20 --label w24 --out w24-op.json
-  ./run.sh run --scene tokenize --cpu 0 --iters 20 --label w24 --out w24-tok.json
+  ./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --size test --label w24 --out w24-spec.json
+  ./run.sh torch --label w24 --out w24-torch.json
   ./run.sh report w24.json
   ./run.sh compare w24.json xeon.json
-  ./run.sh glossary
 EOF
 }
 
@@ -87,7 +112,7 @@ cmd_run() {
       --spec-copies) SPEC_COPIES="$2"; shift 2;;
       --list) EXTRA+=(--list); shift;;
       -h|--help)
-        echo "usage: ./run.sh run [--scene NAME] [--backend auto|cuda|xpu|ascend|cpu] [--device N] [--cpu N] [--iters N] [--out FILE] [--label NAME] [--native] [--busy-pct N] [--fail-if-busy] [--spec-size test|train|ref] [--spec-suite intspeed|fpspeed|intrate|fprate]"
+        usage
         exit 0;;
       --) shift; EXTRA+=("$@"); break;;
       *) EXTRA+=("$1"); shift;;
