@@ -347,6 +347,32 @@ DEP_TABLE = [
      "625.x264_s assembly"),
 ]
 
+# Package name per tool, per package manager (Debian vs RHEL/openEuler).
+PKG_NAMES = {
+    "gcc":      {"apt": "gcc",         "dnf": "gcc",           "yum": "gcc"},
+    "g++":      {"apt": "g++",         "dnf": "gcc-c++",       "yum": "gcc-c++"},
+    "gfortran": {"apt": "gfortran",    "dnf": "gcc-gfortran",  "yum": "gcc-gfortran"},
+    "nasm":     {"apt": "nasm",        "dnf": "nasm",          "yum": "nasm"},
+}
+
+
+def pkg_manager() -> str | None:
+    if shutil.which("dnf"):
+        return "dnf"
+    if shutil.which("yum"):
+        return "yum"
+    if shutil.which("apt-get") or shutil.which("apt"):
+        return "apt"
+    return None
+
+
+def install_cmd(missing: list) -> str | None:
+    pm = pkg_manager()
+    if not pm:
+        return None
+    pkgs = [PKG_NAMES[tool][pm] for tool, _ in missing]
+    return f"{pm} install -y " + " ".join(pkgs)
+
 
 def check_deps(suite: str, arch: str) -> list:
     """Return [(tool, why), ...] for missing required build tools."""
@@ -396,6 +422,9 @@ def main() -> int:
         for tool, why in missing:
             log(f"missing build dependency: {tool}  ({why})")
         reason = "missing build deps: " + ", ".join(f"{t}({w})" for t, w in missing)
+        cmd = install_cmd(missing)
+        if cmd:
+            log(f"install: {cmd}")
         log("install them and re-run, otherwise those benchmarks fail to compile (CE) "
             "and the SPEC score is unusable.")
         if args.out:
