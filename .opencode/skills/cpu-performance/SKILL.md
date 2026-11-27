@@ -13,7 +13,7 @@ cd host_cpu_bench
 
 # STEP 1 (SPEC CPU 2017): only if the host already has it. Ask the user for the
 # SPEC workdir (contains bin/runcpu + shrc), then run. Skip when absent.
-./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --size test --label w24 --out w24-spec.json
+./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --label w24 --out w24-spec.json
 
 ./run.sh report w24.json
 ./run.sh compare w24.json other.json

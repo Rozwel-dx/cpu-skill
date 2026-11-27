@@ -65,9 +65,9 @@ run 通用参数:
 
 SPEC CPU 2017 (步骤 1，仅 --scene speccpu 用):
   --spec-root DIR  已安装的 SPEC 目录（含 bin/runcpu + shrc），或用环境变量 SPEC_CPU2017_ROOT
-  --spec-size S    test | train | ref   (默认 test；ref 是正式分，耗时数小时)
+  --spec-size S    test | train | ref   (默认 train 能出分；test 只验证、不给分；ref 正式分耗时数小时)
   --spec-suite S   intspeed | fpspeed | intrate | fprate   (默认 intspeed 单核)
-  --spec-iters N   runcpu 迭代次数 (默认 1)
+  --spec-iters N   runcpu 迭代次数 (默认 3，SPEC 需 ≥3 才计算比值)
   --spec-copies N  多拷贝数，仅 *rate 套件用 (默认 1)
 
 torch 参数:  --label NAME  --out FILE  --iters N
@@ -85,8 +85,8 @@ cmd_run() {
   local SCENE="dataloader" BACKEND="cpu" CPU="0" ITERS="20" WARMUP="1"
   local N=8 C=64 H=128 W=128 MARCH=""
   local OUT="" LABEL=""
-  local SPEC_SIZE="test" SPEC_SUITE="intspeed" SPEC_ROOT=""
-  local SPEC_ITERS="1" SPEC_COPIES="1"
+  local SPEC_SIZE="train" SPEC_SUITE="intspeed" SPEC_ROOT=""
+  local SPEC_ITERS="3" SPEC_COPIES="1"
   local EXTRA=()
   while [[ $# -gt 0 ]]; do
     case "$1" in

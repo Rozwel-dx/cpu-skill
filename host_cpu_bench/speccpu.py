@@ -213,11 +213,28 @@ def parse_result_txt(path: Path) -> dict:
 
             score = math.exp(sum(math.log(x) for x in ratios) / len(ratios))
             metric = metric or "geo_mean_ratio"
+
+    # SPEC prints an "INVALID RUN" banner when the run isn't reportable
+    # (e.g. size=test, iterations<3, unknown flags). Surface the reasons so the
+    # operator understands why spec_score is 0.00 / ratios are "--".
+    invalid = ""
+    if "INVALID RUN" in text:
+        reasons = []
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("#") and s.endswith("#"):
+                inner = s.strip("#").strip()
+                if inner and "INVALID RUN" not in inner and not set(inner) <= set("=- "):
+                    reasons.append(inner)
+        if reasons:
+            invalid = "; ".join(reasons)
+
     return {
         "benchmarks": benches,
         "spec_score": score,
         "spec_metric": metric,
         "result_txt": str(path),
+        "invalid": invalid,
     }
 
 
@@ -411,8 +428,8 @@ def main() -> int:
     p.add_argument("--root", default=os.environ.get("SPEC_CPU2017_ROOT") or "",
                    help="SPEC working directory (contains bin/runcpu and shrc)")
     p.add_argument("--suite", default="intspeed", choices=SUITES)
-    p.add_argument("--size", default="test", choices=SIZES)
-    p.add_argument("--iters", type=int, default=1)
+    p.add_argument("--size", default="train", choices=SIZES)
+    p.add_argument("--iters", type=int, default=3)
     p.add_argument("--copies", type=int, default=1)
     p.add_argument("--timeout", type=int, default=int(os.environ.get("SPEC_TIMEOUT", "10800")))
     p.add_argument("--label", default="")
@@ -476,6 +493,8 @@ def main() -> int:
 
     skipped = not parsed.get("benchmarks") and not parsed.get("spec_score")
     reason = parsed.get("error") or ""
+    if skipped and parsed.get("invalid"):
+        reason = f"invalid run: {parsed['invalid']}"
     rec = build_run(parsed, skipped, reason, args)
     rec["skip_reason"] = reason if skipped else None
     if args.out:
