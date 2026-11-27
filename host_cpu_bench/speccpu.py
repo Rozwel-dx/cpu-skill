@@ -165,7 +165,8 @@ def newest_result(root: Path, suite: str) -> Path | None:
     res = root / "result"
     if not res.is_dir():
         return None
-    files = list(res.glob(f"CPU2017.*.{suite}.txt")) + list(res.glob(f"*.{suite}.txt"))
+    # SPEC result text files are named like CPU2017.009.intspeed.test.txt
+    files = list(res.glob(f"CPU2017.*.{suite}.*.txt")) + list(res.glob(f"*{suite}*.txt"))
     if not files:
         files = list(res.glob("CPU2017.*.txt"))
     if not files:
@@ -179,26 +180,32 @@ def parse_result_txt(path: Path) -> dict:
     benches = []
     score = None
     metric = None
-    row = re.compile(r"^\s*(\d{3}\.[A-Za-z0-9_]+)\s+([0-9.]+)\s+([0-9]+)\s+([0-9.]+)")
+
+    # Benchmark row: a benchmark name (3 digits + suffix) followed by numbers;
+    # the ratio is the first float on the line (base column). Tolerant to the
+    # 6-column base/peak table SPEC prints.
+    row = re.compile(r"^\s*(\d{3}\.[A-Za-z0-9_]+)\b.*?\s([0-9]+\.[0-9]+)")
+    # Metric line: "SPECspeed2017_int_base" (or _peak) followed by a float.
     met = re.compile(
-        r"^\s*(?:Est\.\s+)?(SPEC(?:speed|rate)2017_[a-z]+_base)\s+([0-9.]+)", re.I
+        r"(SPEC(?:speed|rate)2017_(?:int|fp)_(?:base|peak))\b[^\d]*?([0-9]+\.[0-9]+)"
     )
+
     for line in text.splitlines():
+        m = met.search(line)
+        if m and m.group(1).endswith("_base"):
+            metric = m.group(1)
+            score = float(m.group(2))
         m = row.match(line)
         if m:
             benches.append(
                 {
                     "name": m.group(1),
-                    "seconds": float(m.group(2)),
-                    "copies": int(m.group(3)),
-                    "ratio": float(m.group(4)),
+                    "seconds": 0.0,
+                    "copies": 1,
+                    "ratio": float(m.group(2)),
                 }
             )
-            continue
-        m = met.search(line)
-        if m:
-            metric = m.group(1)
-            score = float(m.group(2))
+
     if score is None and benches:
         ratios = [b["ratio"] for b in benches if b.get("ratio")]
         if ratios:
