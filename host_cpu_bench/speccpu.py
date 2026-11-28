@@ -341,7 +341,7 @@ def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
     }
 
 
-def write_report(path: Path, label: str, spec_check: dict, rec: dict) -> None:
+def write_report(path: Path, label: str, spec_check: dict, rec: dict, idle_check: dict | None = None) -> None:
     host, mach = host_ident()
     payload = {
         "schema": "host_cpu_bench/v1",
@@ -351,6 +351,8 @@ def write_report(path: Path, label: str, spec_check: dict, rec: dict) -> None:
         "spec_check": spec_check,
         "runs": [rec],
     }
+    if idle_check:
+        payload["idle_check"] = idle_check
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log(f"wrote {path}")
 
@@ -364,6 +366,32 @@ def merge_reports(spec_path: Path, bench_path: Path, out_path: Path) -> None:
         bench["spec_check"] = spec["spec_check"]
     out_path.write_text(json.dumps(bench, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log(f"merged {spec_path} + {bench_path} -> {out_path}")
+
+
+def _read_proc_stat_total() -> tuple[int, int] | None:
+    """Aggregate /proc/stat 'cpu ' line -> (busy, total) ticks."""
+    try:
+        with open("/proc/stat", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("cpu "):
+                    v = [int(x) for x in line.split()[1:]]
+                    idle = v[3] + (v[4] if len(v) > 4 else 0)  # idle + iowait
+                    return sum(v) - idle, sum(v)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def sample_system_busy_pct(window: float = 1.0) -> float:
+    """Sample whole-system CPU busy% over `window` seconds. Returns -1 on error."""
+    a = _read_proc_stat_total()
+    if not a:
+        return -1.0
+    time.sleep(max(0.2, window))
+    b = _read_proc_stat_total()
+    if not b or b[1] <= a[1]:
+        return -1.0
+    return 100.0 * (b[0] - a[0]) / (b[1] - a[1])
 
 
 # Build-time tools each suite needs, so we can warn up front which benchmarks
@@ -435,6 +463,10 @@ def main() -> int:
     p.add_argument("--label", default="")
     p.add_argument("--out", type=Path, default=None)
     p.add_argument("--allow-skip", action="store_true")
+    p.add_argument("--busy-pct", type=float, default=5.0,
+                   help="warn if whole-system CPU is busier than N%% before the run (default 5)")
+    p.add_argument("--fail-if-busy", action="store_true",
+                   help="exit 3 without running if the idle check warns")
     p.add_argument("--merge", nargs=2, metavar=("SPEC_JSON", "BENCH_JSON"))
     p.add_argument("--merge-out", type=Path, default=None)
     args = p.parse_args()
@@ -477,17 +509,42 @@ def main() -> int:
     spec_check["suite"] = args.suite
     spec_check["size"] = args.size
     log(f"runcpu suite={args.suite} size={args.size} iters={args.iters} copies={args.copies}")
+
+    # Whole-system idle check: SPEC uses more than one core (OpenMP threads, or
+    # many copies for *rate), so sample the aggregate, not a single core.
+    idle_check = None
+    busy = sample_system_busy_pct(1.0)
+    if busy >= 0:
+        idle_check = {
+            "cpu": "all",
+            "window_s": 1.0,
+            "busy_pct": round(busy, 2),
+            "threshold_pct": args.busy_pct,
+            "warn": busy > args.busy_pct,
+        }
+        if busy > args.busy_pct:
+            log(f"[warn] system is {busy:.2f}% busy (> {args.busy_pct:.1f}% threshold); "
+                "SPEC score will be skewed low")
+            if args.fail_if_busy:
+                rec = build_run(None, True, f"system busy {busy:.2f}% > {args.busy_pct:.1f}%", args)
+                if args.out:
+                    write_report(args.out, label, spec_check, rec, idle_check)
+                print(f"result scene=speccpu kind=spec step=1 skipped=1 reason=system busy {busy:.2f}%")
+                return 3
+    else:
+        log("[warn] could not sample /proc/stat for idle check")
+
     try:
         parsed = run_runcpu(root, args.suite, args.size, args.iters, args.copies, args.timeout)
     except subprocess.TimeoutExpired:
         rec = build_run(None, True, f"runcpu timed out after {args.timeout}s", args)
         if args.out:
-            write_report(args.out, label, spec_check, rec)
+            write_report(args.out, label, spec_check, rec, idle_check)
         return 1
     except Exception as e:
         rec = build_run(None, True, f"runcpu failed: {e}", args)
         if args.out:
-            write_report(args.out, label, spec_check, rec)
+            write_report(args.out, label, spec_check, rec, idle_check)
         log(str(e))
         return 1 if not args.allow_skip else 0
 
@@ -498,7 +555,7 @@ def main() -> int:
     rec = build_run(parsed, skipped, reason, args)
     rec["skip_reason"] = reason if skipped else None
     if args.out:
-        write_report(args.out, label, spec_check, rec)
+        write_report(args.out, label, spec_check, rec, idle_check)
     print(
         "result scene=speccpu kind=spec step=1 skipped=%d "
         "spec_score=%s spec_metric=%s seconds=%.3f size=%s suite=%s"

@@ -85,6 +85,7 @@ cmd_run() {
   local SCENE="dataloader" BACKEND="cpu" CPU="0" ITERS="20" WARMUP="1"
   local N=8 C=64 H=128 W=128 MARCH=""
   local OUT="" LABEL=""
+  local BUSY_PCT="" FAIL_IF_BUSY=0
   local SPEC_SIZE="train" SPEC_SUITE="intspeed" SPEC_ROOT=""
   local SPEC_ITERS="3" SPEC_COPIES="1"
   local EXTRA=()
@@ -102,8 +103,8 @@ cmd_run() {
       --native) MARCH=native; shift;;
       --out) OUT="$2"; EXTRA+=(--out "$2"); shift 2;;
       --label) LABEL="$2"; EXTRA+=(--label "$2"); shift 2;;
-      --busy-pct) EXTRA+=(--busy-pct "$2"); shift 2;;
-      --fail-if-busy) EXTRA+=(--fail-if-busy); shift;;
+      --busy-pct) BUSY_PCT="$2"; EXTRA+=(--busy-pct "$2"); shift 2;;
+      --fail-if-busy) FAIL_IF_BUSY=1; EXTRA+=(--fail-if-busy); shift;;
       --device) EXTRA+=(--device "$2"); shift 2;;
       --spec-size) SPEC_SIZE="$2"; shift 2;;
       --spec-suite) SPEC_SUITE="$2"; shift 2;;
@@ -142,6 +143,8 @@ cmd_run() {
     local SPEC_ARGS=(--suite "$SPEC_SUITE" --size "$SPEC_SIZE" --iters "$SPEC_ITERS" --copies "$SPEC_COPIES" --out "$SPEC_JSON")
     [[ -n "$LABEL" ]] && SPEC_ARGS+=(--label "$LABEL")
     [[ -n "$SPEC_ROOT" ]] && SPEC_ARGS+=(--root "$SPEC_ROOT")
+    [[ -n "$BUSY_PCT" ]] && SPEC_ARGS+=(--busy-pct "$BUSY_PCT")
+    [[ "$FAIL_IF_BUSY" == 1 ]] && SPEC_ARGS+=(--fail-if-busy)
     [[ "$SCENE" == all ]] && SPEC_ARGS+=(--allow-skip)
     echo "cmd: python speccpu.py ${SPEC_ARGS[*]}"
     set +e
