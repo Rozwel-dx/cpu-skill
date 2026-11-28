@@ -147,9 +147,9 @@ def prepare_config(root: Path) -> str:
     else:
         text += "\nEXTRA_COPTIMIZE = -fcommon\n"
     extra = f"""
-# host_cpu_bench overrides: not a SPEC publication run
+# host_cpu_bench overrides
 default:
-   reportable      = 0
+   reportable      = 1
    mean_anyway     = 1
    ignore_errors   = 1
    output_format   = text,csv
@@ -181,10 +181,11 @@ def parse_result_txt(path: Path) -> dict:
     score = None
     metric = None
 
-    # Benchmark row: a benchmark name (3 digits + suffix) followed by numbers;
-    # the ratio is the first float on the line (base column). Tolerant to the
-    # 6-column base/peak table SPEC prints.
-    row = re.compile(r"^\s*(\d{3}\.[A-Za-z0-9_]+)\b.*?\s([0-9]+\.[0-9]+)")
+    # Results table row: "600.perlbench_s   4   27.4   2.14 ..." -> name, threads,
+    # run time, ratio. Require the integer threads column so we only hit the
+    # results table, not per-iteration run-time lines. The ratio is the value
+    # AFTER the run time; it is "--"/blank when SPEC marks the run invalid.
+    row = re.compile(r"^\s*(\d{3}\.[A-Za-z0-9_]+)\s+\d+\s+([0-9.]+)\s+([0-9.]+)")
     # Metric line: "SPECspeed2017_int_base" (or _peak) followed by a float.
     met = re.compile(
         r"(SPEC(?:speed|rate)2017_(?:int|fp)_(?:base|peak))\b[^\d]*?([0-9]+\.[0-9]+)"
@@ -200,14 +201,14 @@ def parse_result_txt(path: Path) -> dict:
             benches.append(
                 {
                     "name": m.group(1),
-                    "seconds": 0.0,
+                    "seconds": float(m.group(2)),
                     "copies": 1,
-                    "ratio": float(m.group(2)),
+                    "ratio": float(m.group(3)),
                 }
             )
 
     if score is None and benches:
-        ratios = [b["ratio"] for b in benches if b.get("ratio")]
+        ratios = [b["ratio"] for b in benches if b.get("ratio") and b["ratio"] > 0]
         if ratios:
             import math
 
