@@ -117,7 +117,7 @@ GLOSSARY = [
         "role": "score",
         "meaning": "SPEC CPU 2017 套件分（如 SPECspeed2017_int_base）。没有官方 metric 时退回 1/seconds。",
         "how": "同 suite、同 size 下越大越好。kind=spec 用它打相对分，不进 CPU 总分。",
-        "not": "size=test/train 不是 SPEC 发表分。不要和 rate_mbs 混用。",
+        "not": "train 不是 SPEC 官方发表分（对外发表要用 ref）；内部 x86/ARM 对比用 train 就够。不要和 rate_mbs 混用。",
     },
     {
         "name": "checksum",
@@ -327,7 +327,8 @@ def comment_scene(scene: dict) -> list[str]:
     elif kind == "spec":
         notes.append(
             "speccpu（step=1）是 SPEC CPU 2017 硬件基线，不与 Host 路径的 rate_mbs 合成总分。"
-            "size=test/train 只用来验证/对比，不是 SPEC 发表分；发表请用 --spec-size ref。"
+            "train 已经能出分、够做 x86/ARM 相对对比；ref 是 SPEC 官方发表分（更准但耗时数小时），"
+            "只有对外发表才需要，内部对比用 train 即可。"
         )
     return notes
 

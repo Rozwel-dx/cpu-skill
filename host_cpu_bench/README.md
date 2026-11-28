@@ -64,9 +64,10 @@ GPU：有 `nvidia-smi` 用 NVIDIA，否则 `xpu-smi`。NPU：`npu-smi`。
 | 参数 | 默认 | 含义 |
 |---|---|---|
 | `--scene NAME` | 必填 | 场景名，或 `all`（步骤 2–5：dataloader / h2d / d2h / preprocess / launch / operator / tokenize。`speccpu` 暂不纳入，需单独 `--scene speccpu`） |
-| `--spec-size` | `test` | SPEC 工作量：`test` / `train` / `ref`。`test` 只验证安装和相对快慢，不是发表分 |
+| `--spec-size` | `train` | SPEC 工作量：`test` / `train` / `ref`。`train` 能出分（默认）；`test` 只验证能跑、不给分；`ref` 是官方发表分（耗时数小时） |
 | `--spec-suite` | `intspeed` | `intspeed`（单核，默认）/ `fpspeed` / `intrate` / `fprate` |
 | `--spec-root` | 自动 | 已安装的 SPEC 工作目录（含 `bin/runcpu` 和 `shrc`）。也可用环境变量 `SPEC_CPU2017_ROOT`。没找到时跳过 |
+| `--spec-iters` | `3` | runcpu 迭代次数；SPEC 需要 ≥3 次才算出比值 |
 | `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程。**`agent` 场景里 `--cpu` 是 worker 线程的起始核** |
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
@@ -247,7 +248,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 |---|---|---|
 | `kind` | `spec` / `cpu` / `copy` / `launch` / `operator` | 只有 `cpu` 进总分 |
 | `step` | 规划步骤 1–5 | 与上表对应 |
-| `spec_score` | SPEC 套件分 | 只用于 `kind=spec`。test/train 不是发表分 |
+| `spec_score` | SPEC 套件分 | 只用于 `kind=spec`。train 已是有效分；ref 才是官方发表分 |
 | `device_check` | 空闲卡探测摘要 | 插卡场景必须 `ok=true`。失败则这些场景没跑，退出码 4 |
 | `cpu_util` | 进程 CPU 时间 / 墙钟 | 接近 1 = 核在干活；`<0.2` 多半在等设备/IO，这行不当算力分 |
 | `idle_check.busy_pct` | 开跑前 1 秒，绑定核非 idle 占比（user/system/irq，不含 iowait） | 默认阈值 5%，超了告警。核上已有别人时 `rate_mbs`/`ipc` 会偏 |
