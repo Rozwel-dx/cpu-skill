@@ -593,22 +593,20 @@ def main() -> int:
     pr = sub.add_parser("report", help="解读一份 JSON 报告，不打相对分")
     pr.add_argument("report", type=Path)
     pr.add_argument("--out", type=Path, help="write JSON dump")
-    pr.add_argument("--no-glossary", action="store_true")
 
     pc = sub.add_parser("compare", help="对比两份及以上 JSON 并打分")
     pc.add_argument("reports", nargs="+", type=Path)
     pc.add_argument("--out", type=Path, help="write compare JSON")
-    pc.add_argument("--no-glossary", action="store_true")
 
     args = p.parse_args()
     if args.cmd == "glossary":
         print_glossary()
         return 0
     if args.cmd == "report":
-        return _run_files([args.report], args.out, not args.no_glossary, "report")
+        return _run_files([args.report], args.out, False, "report")
     if len(args.reports) < 2:
         p.error("compare 至少需要两份 JSON，读一份请用: report FILE")
-    return _run_files(args.reports, args.out, not args.no_glossary, "compare")
+    return _run_files(args.reports, args.out, False, "compare")
 
 
 if __name__ == "__main__":
