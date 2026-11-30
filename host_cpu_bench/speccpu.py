@@ -250,7 +250,6 @@ def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeo
         "--tune=base",
         f"--size={size}",
         f"--iterations={iters}",
-        "--noreportable",
         "--output_format=text,csv",
         suite,
     ]
