@@ -2,6 +2,7 @@
 #include "bench.h"
 
 #include <dlfcn.h>
+#include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1038,6 +1039,49 @@ static void *try_dl_ppu_named(const char *soname) {
     return try_dl_in(soname, homes, rel);
 }
 
+/* Version-agnostic fallback: glob libhggcrt*.so* across the PPU SDK dirs so a
+ * bumped SONAME (e.g. libhggcrt.so.14) still loads. */
+static void *try_dl_ppu_glob(void) {
+    const char *homes[] = {
+        getenv("PPU_SDK_ROOT"),
+        getenv("PPU_SDK_HOME"),
+        getenv("PPU_ROOT"),
+        "/usr/local/PPU_SDK",
+        "/opt/PPU_SDK",
+        "/usr/local/PPU_SDK/targets/x86_64-linux",
+        "/usr/local/PPU_SDK/targets/aarch64-linux",
+        "/usr/lib64",
+        "/usr/lib",
+        NULL};
+    const char *dirs[] = {
+        "lib", "lib64", "targets/x86_64-linux/lib", "targets/aarch64-linux/lib", "", NULL};
+    for (int h = 0; homes[h]; h++) {
+        if (!homes[h] || !homes[h][0])
+            continue;
+        for (int d = 0; dirs[d]; d++) {
+            char pat[512];
+            if (dirs[d][0])
+                snprintf(pat, sizeof(pat), "%s/%s/libhggcrt*.so*", homes[h], dirs[d]);
+            else
+                snprintf(pat, sizeof(pat), "%s/libhggcrt*.so*", homes[h]);
+            glob_t g;
+            if (glob(pat, 0, NULL, &g) != 0) {
+                globfree(&g);
+                continue;
+            }
+            for (size_t i = 0; i < g.gl_pathc; i++) {
+                void *h = dlopen(g.gl_pathv[i], RTLD_NOW | RTLD_GLOBAL);
+                if (h) {
+                    globfree(&g);
+                    return h;
+                }
+            }
+            globfree(&g);
+        }
+    }
+    return NULL;
+}
+
 static int xpu_bind_klx(void) {
     g_lib_xpu = try_dl_xpu_named("libxpurt.so");
     if (!g_lib_xpu)
@@ -1324,6 +1368,7 @@ static int ascend_bind_syms(void) {
 }
 
 static int ppu_bind_syms(void) {
+    /* fast path: known sonames, then version-agnostic glob */
     static const char *names[] = {
         "libhggcrt.so.13", "libhggcrt.13.0.so", "libhggcrt.so", "libhggcrt.so.1", NULL};
     for (int i = 0; names[i]; i++) {
@@ -1331,6 +1376,8 @@ static int ppu_bind_syms(void) {
         if (g_lib_ppu)
             break;
     }
+    if (!g_lib_ppu)
+        g_lib_ppu = try_dl_ppu_glob();
     if (!g_lib_ppu)
         return -1;
     hggcMemcpy = (void *)sym(g_lib_ppu, "hggcMemcpy");
