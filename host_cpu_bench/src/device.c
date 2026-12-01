@@ -1016,6 +1016,28 @@ static void *try_dl_xpu_named(const char *soname) {
     return try_dl_in(soname, homes, rel);
 }
 
+static void *try_dl_ppu_named(const char *soname) {
+    const char *homes[] = {
+        getenv("PPU_SDK_ROOT"),
+        getenv("PPU_SDK_HOME"),
+        getenv("PPU_ROOT"),
+        "/usr/local/PPU_SDK",
+        "/opt/PPU_SDK",
+        "/usr/local/PPU_SDK/targets/x86_64-linux",
+        "/usr/local/PPU_SDK/targets/aarch64-linux",
+        "/usr/lib64",
+        "/usr/lib",
+        NULL};
+    const char *rel[] = {
+        "lib/%s",
+        "lib64/%s",
+        "targets/x86_64-linux/lib/%s",
+        "targets/aarch64-linux/lib/%s",
+        "%s",
+        NULL};
+    return try_dl_in(soname, homes, rel);
+}
+
 static int xpu_bind_klx(void) {
     g_lib_xpu = try_dl_xpu_named("libxpurt.so");
     if (!g_lib_xpu)
@@ -1302,8 +1324,13 @@ static int ascend_bind_syms(void) {
 }
 
 static int ppu_bind_syms(void) {
-    static const char *names[] = {"libhggcrt.so.13", "libhggcrt.so", "libhggcrt.so.1", NULL};
-    g_lib_ppu = try_dl(names);
+    static const char *names[] = {
+        "libhggcrt.so.13", "libhggcrt.13.0.so", "libhggcrt.so", "libhggcrt.so.1", NULL};
+    for (int i = 0; names[i]; i++) {
+        g_lib_ppu = try_dl_ppu_named(names[i]);
+        if (g_lib_ppu)
+            break;
+    }
     if (!g_lib_ppu)
         return -1;
     hggcMemcpy = (void *)sym(g_lib_ppu, "hggcMemcpy");
@@ -1335,7 +1362,7 @@ static int ppu_probe(struct cand *out, int maxn, int want_id, char *log, size_t 
         tmp[i].mem_used_mb = -1;
         tmp[i].mem_total_mb = -1;
     }
-    int nfound = 0, cur = -1;
+    int nfound = 0, cur = -1, in_procs = 0;
 
     const char *p = buf;
     while (p && *p) {
@@ -1353,12 +1380,30 @@ static int ppu_probe(struct cand *out, int maxn, int want_id, char *log, size_t 
             continue;
         if (strstr(line, "PPU-SMI") || strstr(line, "PPU  Name") || strstr(line, "Fan  Temp"))
             continue;
-        if (strstr(line, "Processes") || strstr(line, "PPU    GI"))
+        if (strstr(line, "Processes")) {
+            in_procs = 1;
+            continue;
+        }
+        if (strstr(line, "PPU    GI"))
             continue;
 
         const char *q = bar + 1;
         while (*q == ' ')
             q++;
+
+        if (in_procs) {
+            /* process row: "| <id>  ..." or "No running processes" */
+            if (*q >= '0' && *q <= '9') {
+                int id = atoi(q);
+                if (id >= 0 && id < 32)
+                    tmp[id].nprocs++;
+            } else if (strcasestr(line, "No running processes")) {
+                for (int i = 0; i < nfound; i++)
+                    tmp[i].nprocs = 0;
+            }
+            continue;
+        }
+
         if (*q >= '0' && *q <= '9') {
             int id = atoi(q);
             if (id >= 0 && id < 32) {
@@ -1384,11 +1429,6 @@ static int ppu_probe(struct cand *out, int maxn, int want_id, char *log, size_t 
                     tmp[cur].util = util;
             }
             continue;
-        }
-
-        if (strcasestr(line, "No running processes")) {
-            for (int i = 0; i < nfound; i++)
-                tmp[i].nprocs = 0;
         }
     }
 
