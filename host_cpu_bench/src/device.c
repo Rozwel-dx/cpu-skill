@@ -22,7 +22,7 @@
 #define ACL_FLOAT 0
 #define ACL_FORMAT_ND 2
 
-enum { DEV_NONE = 0, DEV_CUDA, DEV_ASCEND, DEV_XPU };
+enum { DEV_NONE = 0, DEV_CUDA, DEV_ASCEND, DEV_XPU, DEV_PPU };
 enum { XPU_FLAVOR_NONE = 0, XPU_FLAVOR_KLX = 1, XPU_FLAVOR_INTEL = 2 };
 
 struct cand {
@@ -47,6 +47,7 @@ static void *g_lib_acl;
 static void *g_lib_nnop;
 static void *g_lib_opapi;
 static void *g_lib_xpu;
+static void *g_lib_ppu;
 static int g_xpu_flavor;
 static int g_xpu_h2d = 1, g_xpu_d2h = 2, g_xpu_d2d = 3;
 static void *g_stream;
@@ -161,6 +162,16 @@ static int (*aclnnAddGetWorkspaceSize)(const void *, const void *, const void *,
                                        void *, uint64_t *, void **);
 static int (*aclnnAdd)(void *, uint64_t, void *, void *);
 
+/* HGGC PPU (ZW-M890P). Runtime lib is libhggcrt.so; only memcpy is needed for
+ * the copy/roundtrip scenes; launch/operator fall back to a D2D copy like XPU. */
+#define PPU_H2D 1
+#define PPU_D2H 2
+#define PPU_D2D 3
+static int (*hggcMalloc)(void **, size_t);
+static int (*hggcFree)(void *);
+static int (*hggcMemcpy)(void *, const void *, size_t, int);
+static int (*hggcDeviceSynchronize)(void);
+
 static void *g_t_self, *g_t_other, *g_t_out, *g_alpha;
 static void *g_workspace;
 static uint64_t g_ws_cap;
@@ -191,6 +202,8 @@ const char *device_backend_name(void) {
         return "ascend";
     if (g_kind == DEV_XPU)
         return "xpu";
+    if (g_kind == DEV_PPU)
+        return "ppu";
     return "none";
 }
 
@@ -1288,6 +1301,113 @@ static int ascend_bind_syms(void) {
     return 0;
 }
 
+static int ppu_bind_syms(void) {
+    static const char *names[] = {"libhggcrt.so.13", "libhggcrt.so", "libhggcrt.so.1", NULL};
+    g_lib_ppu = try_dl(names);
+    if (!g_lib_ppu)
+        return -1;
+    hggcMemcpy = (void *)sym(g_lib_ppu, "hggcMemcpy");
+    if (!hggcMemcpy)
+        return -1;
+    hggcMalloc = (void *)sym(g_lib_ppu, "hggcMalloc");
+    hggcFree = (void *)sym(g_lib_ppu, "hggcFree");
+    hggcDeviceSynchronize = (void *)sym(g_lib_ppu, "hggcDeviceSynchronize");
+    return 0;
+}
+
+/* ppu-smi prints each card as a "| <id>  Name ..." header line followed by a
+ * "| ... | <used>MiB / <total>MiB ... | <util%> ..." line. */
+static int ppu_probe(struct cand *out, int maxn, int want_id, char *log, size_t logn) {
+    if (!cmd_exists("ppu-smi")) {
+        snprintf(log, logn, "ppu: ppu-smi not found");
+        return 0;
+    }
+    char buf[32768];
+    if (run_cmd("ppu-smi 2>/dev/null", buf, sizeof(buf)) != 0 || !buf[0]) {
+        snprintf(log, logn, "ppu: ppu-smi returned nothing");
+        return 0;
+    }
+
+    struct cand tmp[32];
+    memset(tmp, 0, sizeof(tmp));
+    for (int i = 0; i < 32; i++) {
+        tmp[i].util = -1;
+        tmp[i].mem_used_mb = -1;
+        tmp[i].mem_total_mb = -1;
+    }
+    int nfound = 0, cur = -1;
+
+    const char *p = buf;
+    while (p && *p) {
+        char line[512];
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(line))
+            len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = 0;
+        p = nl ? nl + 1 : NULL;
+
+        const char *bar = strchr(line, '|');
+        if (!bar)
+            continue;
+        if (strstr(line, "PPU-SMI") || strstr(line, "PPU  Name") || strstr(line, "Fan  Temp"))
+            continue;
+        if (strstr(line, "Processes") || strstr(line, "PPU    GI"))
+            continue;
+
+        const char *q = bar + 1;
+        while (*q == ' ')
+            q++;
+        if (*q >= '0' && *q <= '9') {
+            int id = atoi(q);
+            if (id >= 0 && id < 32) {
+                tmp[id].kind = DEV_PPU;
+                tmp[id].id = id;
+                if (id + 1 > nfound)
+                    nfound = id + 1;
+                cur = id;
+            }
+            continue;
+        }
+
+        if (cur >= 0 && cur < 32 && strstr(line, "MiB") && strstr(line, "%")) {
+            const char *b2 = strchr(bar + 1, '|');
+            const char *b3 = b2 ? strchr(b2 + 1, '|') : NULL;
+            if (b2 && b3) {
+                double used = 0, total = 0, util = 0;
+                if (sscanf(b2 + 1, " %lfMiB / %lfMiB", &used, &total) == 2) {
+                    tmp[cur].mem_used_mb = used;
+                    tmp[cur].mem_total_mb = total;
+                }
+                if (sscanf(b3 + 1, " %lf%%", &util) == 1)
+                    tmp[cur].util = util;
+            }
+            continue;
+        }
+
+        if (strcasestr(line, "No running processes")) {
+            for (int i = 0; i < nfound; i++)
+                tmp[i].nprocs = 0;
+        }
+    }
+
+    int n = 0;
+    for (int i = 0; i < nfound && n < maxn; i++) {
+        if (tmp[i].kind != DEV_PPU)
+            continue;
+        out[n] = tmp[i];
+        out[n].idle = cand_is_idle(&out[n]);
+        snprintf(out[n].note, sizeof(out[n].note),
+                 "ppu dev%d util=%.0f%% mem=%.0f/%.0fMB procs=%d %s",
+                 out[n].id, out[n].util, out[n].mem_used_mb, out[n].mem_total_mb,
+                 out[n].nprocs, out[n].idle ? "idle" : "busy");
+        n++;
+    }
+    snprintf(log, logn, "ppu: %d PPU(s) from ppu-smi", n);
+    return n;
+}
+
 static const char *kPtx =
     ".version 6.4\n"
     ".target sm_60\n"
@@ -1406,6 +1526,8 @@ int device_malloc(void **p, size_t n) {
         return aclrtMalloc(p, n, ACL_HUGE_FIRST) == ACL_SUCCESS ? 0 : -1;
     if (g_kind == DEV_XPU)
         return xpu_do_malloc(p, n);
+    if (g_kind == DEV_PPU)
+        return (hggcMalloc && hggcMalloc(p, n) == 0) ? 0 : -1;
     return -1;
 }
 
@@ -1418,6 +1540,8 @@ int device_free(void *p) {
         return aclrtFree(p) == ACL_SUCCESS ? 0 : -1;
     if (g_kind == DEV_XPU)
         return xpu_do_free(p);
+    if (g_kind == DEV_PPU)
+        return (hggcFree && hggcFree(p) == 0) ? 0 : -1;
     return -1;
 }
 
@@ -1476,6 +1600,8 @@ int device_h2d(void *d, const void *h, size_t n) {
         return aclrtMemcpy(d, n, h, n, ACL_H2D) == ACL_SUCCESS ? 0 : -1;
     if (g_kind == DEV_XPU)
         return xpu_do_copy(d, h, n, g_xpu_h2d);
+    if (g_kind == DEV_PPU)
+        return hggcMemcpy(d, h, n, PPU_H2D) == 0 ? 0 : -1;
     return -1;
 }
 
@@ -1486,6 +1612,8 @@ int device_d2h(void *h, const void *d, size_t n) {
         return aclrtMemcpy(h, n, d, n, ACL_D2H) == ACL_SUCCESS ? 0 : -1;
     if (g_kind == DEV_XPU)
         return xpu_do_copy(h, d, n, g_xpu_d2h);
+    if (g_kind == DEV_PPU)
+        return hggcMemcpy(h, d, n, PPU_D2H) == 0 ? 0 : -1;
     return -1;
 }
 
@@ -1503,6 +1631,11 @@ int device_sync(void) {
     }
     if (g_kind == DEV_XPU)
         return xpu_do_wait();
+    if (g_kind == DEV_PPU) {
+        if (hggcDeviceSynchronize)
+            return hggcDeviceSynchronize() == 0 ? 0 : -1;
+        return 0; /* hggcMemcpy is synchronous */
+    }
     return -1;
 }
 
@@ -1539,6 +1672,8 @@ int device_launch_once(void) {
     }
     if (g_kind == DEV_XPU)
         return xpu_do_copy(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), g_xpu_d2d);
+    if (g_kind == DEV_PPU)
+        return hggcMemcpy(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), PPU_D2D) == 0 ? 0 : -1;
     return -1;
 }
 
@@ -1569,6 +1704,8 @@ int device_prepare_launch(void) {
             return -1;
     } else if (g_kind == DEV_XPU) {
         /* Tiny device copy is the in-tree launch; no PTX/aclnn on XPU. */
+    } else if (g_kind == DEV_PPU) {
+        /* Tiny D2D copy is the launch on PPU (no kernel launch API wired). */
     } else
         return -1;
     g_launch_ready = 1;
@@ -1666,6 +1803,8 @@ int device_prepare_operator(size_t nelem) {
             return -1;
     } else if (g_kind == DEV_XPU) {
         /* Full-size D2D stands in for Add on XPU. */
+    } else if (g_kind == DEV_PPU) {
+        /* Full-size D2D stands in for Add on PPU. */
     } else
         return -1;
     g_op_ready = 1;
@@ -1714,6 +1853,8 @@ int device_operator_once(void) {
     }
     if (g_kind == DEV_XPU)
         return xpu_do_copy(g_op_c, g_op_a, g_op_nelem * sizeof(float), g_xpu_d2d);
+    if (g_kind == DEV_PPU)
+        return hggcMemcpy(g_op_c, g_op_a, g_op_nelem * sizeof(float), PPU_D2D) == 0 ? 0 : -1;
     return -1;
 }
 
@@ -1762,6 +1903,13 @@ static int open_runtime(int kind, int id, char *err, size_t errn) {
     }
     if (kind == DEV_XPU)
         return xpu_open(g_xpu_flavor, id, err, errn);
+    if (kind == DEV_PPU) {
+        if (ppu_bind_syms() != 0) {
+            snprintf(err, errn, "dlopen libhggcrt.so failed");
+            return -1;
+        }
+        return 0;
+    }
     snprintf(err, errn, "unknown device kind");
     return -1;
 }
@@ -1785,11 +1933,12 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
     if (err && errn)
         err[0] = 0;
 
-    int want_cuda = 0, want_asc = 0, want_xpu = 0;
+    int want_cuda = 0, want_asc = 0, want_xpu = 0, want_ppu = 0;
     if (!backend || !backend[0] || !strcmp(backend, "cpu") || !strcmp(backend, "auto")) {
         want_cuda = 1;
         want_asc = 1;
         want_xpu = 1;
+        want_ppu = 1;
     } else if (!strcmp(backend, "cuda") || !strcmp(backend, "gpu")) {
         want_cuda = 1;
         want_xpu = 1;
@@ -1797,21 +1946,25 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
         want_xpu = 1;
     else if (!strcmp(backend, "ascend"))
         want_asc = 1;
+    else if (!strcmp(backend, "ppu"))
+        want_ppu = 1;
     else {
-        snprintf(err, errn, "unknown --backend %s (use cpu|auto|cuda|xpu|ascend)", backend);
+        snprintf(err, errn, "unknown --backend %s (use cpu|auto|cuda|xpu|ascend|ppu)", backend);
         set_check(err);
         return -1;
     }
 
     struct cand cands[32];
     int nc = 0;
-    char logc[192] = {0}, loga[192] = {0}, logx[192] = {0};
+    char logc[192] = {0}, loga[192] = {0}, logx[192] = {0}, logp[192] = {0};
     if (want_cuda)
         nc += cuda_probe(cands + nc, 32 - nc, device_id, logc, sizeof(logc));
     if (want_xpu)
         nc += xpu_probe(cands + nc, 32 - nc, device_id, logx, sizeof(logx));
     if (want_asc)
         nc += ascend_probe(cands + nc, 32 - nc, device_id, loga, sizeof(loga));
+    if (want_ppu)
+        nc += ppu_probe(cands + nc, 32 - nc, device_id, logp, sizeof(logp));
 
     char summary[1600];
     summary[0] = 0;
@@ -1823,6 +1976,9 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
     if (loga[0])
         snprintf(summary + strlen(summary), sizeof(summary) - strlen(summary),
                  "%s%s", summary[0] ? " | " : "", loga);
+    if (logp[0])
+        snprintf(summary + strlen(summary), sizeof(summary) - strlen(summary),
+                 "%s%s", summary[0] ? " | " : "", logp);
     append_notes(summary, sizeof(summary), cands, nc);
     set_check(summary);
 

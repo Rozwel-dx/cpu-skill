@@ -51,7 +51,7 @@ Scenes (--scene):
 
 run 通用参数:
   --scene NAME     场景名或 all
-  --backend NAME   cpu | auto | cuda | xpu | ascend   (设备场景把 cpu 当 auto)
+  --backend NAME   cpu | auto | cuda | xpu | ascend | ppu   (设备场景把 cpu 当 auto)
   --device N       只用这张卡 (默认 -1 = 第一张空闲卡)
   --cpu N          绑这个逻辑核 (默认 0；-1 不绑；agent 里是 worker 起始核)
   --iters N        计时内迭代次数 (默认 20)

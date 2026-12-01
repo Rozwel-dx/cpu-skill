@@ -19,7 +19,7 @@ static void usage(void) {
         "  --scene NAME       dataloader | h2d | d2h | preprocess | launch |\n"
         "                     operator | tokenize | agent | all\n"
         "                     (speccpu is step 1; run it through ./run.sh)\n"
-        "  --backend NAME     cpu | auto | ascend | cuda | xpu   (default cpu; device scenes treat cpu as auto)\n"
+        "  --backend NAME     cpu | auto | ascend | cuda | xpu | ppu   (default cpu; device scenes treat cpu as auto)\n"
         "  --device N         only this GPU/NPU id (default -1 = first idle card)\n"
         "  --cpu N            bind this physical CPU (default 0, -1 = no bind)\n"
         "  --iters N          timed iterations (default 20)\n"
