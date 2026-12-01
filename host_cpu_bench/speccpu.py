@@ -157,8 +157,12 @@ default:
    teeout          = 1
    makeflags       = -j{max(1, os.cpu_count() or 1)}
 """
-    dest.write_text(text + extra, encoding="utf-8")
-    log(f"config {dest} (from {example.name}, gcc_dir={prefix})")
+    final = text + extra
+    if dest.is_file() and dest.read_text(encoding="utf-8", errors="replace") == final:
+        log(f"config {dest} unchanged")
+    else:
+        dest.write_text(final, encoding="utf-8")
+        log(f"config {dest} (from {example.name}, gcc_dir={prefix})")
     return dest.name
 
 
@@ -240,7 +244,7 @@ def parse_result_txt(path: Path) -> dict:
     }
 
 
-def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeout: int) -> dict:
+def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeout: int, no_build: bool = False) -> dict:
     cfg = prepare_config(root)
     shrc = root / "shrc"
     if not shrc.is_file():
@@ -252,8 +256,10 @@ def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeo
         f"--size={size}",
         f"--iterations={iters}",
         "--output_format=text,csv",
-        suite,
     ]
+    if no_build:
+        runcpu_args.append("--nobuild")
+    runcpu_args.append(suite)
     if suite.endswith("rate"):
         runcpu_args.append(f"--copies={copies}")
     cmd = f"cd {shlex.quote(str(root))} && source ./shrc && runcpu " + " ".join(runcpu_args)
@@ -469,6 +475,8 @@ def main() -> int:
                    help="warn if whole-system CPU is busier than N%% before the run (default 5)")
     p.add_argument("--fail-if-busy", action="store_true",
                    help="exit 3 without running if the idle check warns")
+    p.add_argument("--no-build", action="store_true",
+                   help="pass --nobuild to runcpu: reuse already-built binaries (skip compile)")
     p.add_argument("--merge", nargs=2, metavar=("SPEC_JSON", "BENCH_JSON"))
     p.add_argument("--merge-out", type=Path, default=None)
     args = p.parse_args()
@@ -537,7 +545,7 @@ def main() -> int:
         log("[warn] could not sample /proc/stat for idle check")
 
     try:
-        parsed = run_runcpu(root, args.suite, args.size, args.iters, args.copies, args.timeout)
+        parsed = run_runcpu(root, args.suite, args.size, args.iters, args.copies, args.timeout, args.no_build)
     except subprocess.TimeoutExpired:
         rec = build_run(None, True, f"runcpu timed out after {args.timeout}s", args)
         if args.out:
