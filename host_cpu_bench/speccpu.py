@@ -264,6 +264,7 @@ def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeo
             ["bash", "-c", cmd],
             cwd=str(root),
             text=True,
+            input="y\n" * 20,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=timeout,
