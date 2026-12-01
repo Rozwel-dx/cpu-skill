@@ -1396,6 +1396,8 @@ static int ppu_probe(struct cand *out, int maxn, int want_id, char *log, size_t 
     for (int i = 0; i < nfound && n < maxn; i++) {
         if (tmp[i].kind != DEV_PPU)
             continue;
+        if (want_id >= 0 && i != want_id)
+            continue;
         out[n] = tmp[i];
         out[n].idle = cand_is_idle(&out[n]);
         snprintf(out[n].note, sizeof(out[n].note),
