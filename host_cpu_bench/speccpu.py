@@ -13,6 +13,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -255,7 +256,7 @@ def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeo
     ]
     if suite.endswith("rate"):
         runcpu_args.append(f"--copies={copies}")
-    cmd = f"source {shrc} && runcpu " + " ".join(runcpu_args)
+    cmd = f"cd {shlex.quote(str(root))} && source ./shrc && runcpu " + " ".join(runcpu_args)
     log("+ " + cmd)
     t0 = time.time()
     try:
