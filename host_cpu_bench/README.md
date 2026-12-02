@@ -133,7 +133,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 ### 2.3 `h2d`（step=3，kind=copy）
 
-**测什么：** Host→Device 真实拷贝。CUDA 走 `cudaMemcpy`，昇腾走 `aclrtMemcpy`，XPU 走 `xpu_memcpy` 或 Level Zero `zeCommandListAppendMemoryCopy`。优先 pinned host 内存；申请不到再退回普通 `malloc`（接近 pin 池不够时的路径）。
+**测什么：** Host→Device 真实拷贝。CUDA 走 `cudaMemcpy`，昇腾走 `aclrtMemcpy`，XPU 走 `xpu_memcpy` 或 Level Zero `zeCommandListAppendMemoryCopy`，PPU 走 `hggcMemcpy`。优先 pinned host 内存；申请不到再退回普通 `malloc`（接近 pin 池不够时的路径）。
 
 **怎么测：** 默认一块 `n×c×h×w` fp32（约 33.5 MB）拷 `--iters` 次，每次同步。`nvidia-smi` / `xpu-smi` / `npu-smi` 找不到空闲卡则 **退出 4，不拷**。
 
@@ -165,7 +165,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 ### 2.6 `launch`（step=4，kind=launch）
 
-**测什么：** 同一颗「极小 Add」的下发时延（8 个 float）。CUDA：内嵌 PTX 逐元素 `a+b`；昇腾 CANN 9.1/9.2：`aclnnAddGetWorkspaceSize` + `aclnnAdd`；XPU：极小 D2D。prepare 里完成第一次 tiling，计时内每次仍走两段式。
+**测什么：** 同一颗「极小 Add」的下发时延（8 个 float）。CUDA：内嵌 PTX 逐元素 `a+b`；昇腾 CANN 9.1/9.2：`aclnnAddGetWorkspaceSize` + `aclnnAdd`；XPU 与 PPU：极小 D2D 拷贝（异步，见 §2.11）。prepare 里完成第一次 tiling，计时内每次仍走两段式。
 
 **怎么测：** 每个 `--iters` 内下发 64 次再 sync。默认 20×64=1280 次。看 **每次 launch 的墙钟**（`1e6/units_s` 微秒），不要和 GEMM 算力、也不要和 `rate_mbs` 总分混。
 
@@ -173,7 +173,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 ### 2.7 `operator`（step=4，kind=operator）
 
-**测什么：** 完整执行一颗 Add：两块输入 H2D → 设备侧逐元素 Add → 结果 D2H。测的是「一次算子」的 Host+设备往返，**不是**把 dataloader/preprocess/H2D/launch 串行拼接。CUDA 为按元素 PTX Add；昇腾为 `aclnnAdd`；XPU 仍用等长 D2D 作为占位。
+**测什么：** 完整执行一颗 Add：两块输入 H2D → 设备侧逐元素 Add → 结果 D2H。测的是「一次算子」的 Host+设备往返，**不是**把 dataloader/preprocess/H2D/launch 串行拼接。CUDA 为按元素 PTX Add；昇腾为 `aclnnAdd`；XPU/PPU 用等长 D2D 拷贝作为占位（见 §2.11）。
 
 **怎么测：** 形状与 `h2d` 相同（默认约 33.5 MB × 2 输入）。每轮 roundtrip 一次并 sync。无空闲卡退出 4。
 
@@ -214,6 +214,39 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 ```
 
 产出场景：`torch-cpu-op`（CPU 小算子 eager，us/op，kind=torch）、`torch-dev-op`（设备小算子 eager，kind=operator）、`torch-dev-h2d` / `torch-dev-d2h`（设备张量拷贝，kind=copy）。有 `torch` 且设备后端（cuda/xpu/npu）可用就跑设备部分，否则只有 CPU 部分。这些也走 `report`/`compare`，但 `kind=torch` 不进任何总分，只做逐场景参照；`operator`/`copy` 因场景名不同（`torch-dev-*`）也不会和 C 场景的 `operator`/`h2d`/`d2h` 混。
+
+### 2.11 设备后端方法差异（对比前必读）
+
+四个设备后端（CUDA / 昇腾 Ascend / XPU / PPU）在 **拷贝类场景（h2d/d2h）已经对齐**，但在 **launch / operator 上方法不同**，跨后端对比前必须知道差在哪。
+
+**h2d / d2h（已对齐）**：四个后端都是「真实 memcpy，同步返回」——
+
+| 后端 | 实际调用 |
+|---|---|
+| CUDA | `cudaMemcpy`（同步） |
+| 昇腾 | `aclrtMemcpy`（同步） |
+| XPU 昆仑芯 | `xpu_memcpy` + `xpu_wait` |
+| XPU Intel | `zeCommandListAppendMemoryCopy` + `zeCommandListHostSynchronize` |
+| PPU | `hggcMemcpy`（同步） |
+
+> 唯一小差异是 XPU 是「异步 API + 立即 wait」，其余是「同步 API」，但都是「拷一次、等一次」，口径一致，可直接比。
+
+**launch / operator（方法不同，不能直接比）**：
+
+| 后端 | launch 做什么 | operator 做什么 |
+|---|---|---|
+| CUDA | **异步 PTX kernel 真做 `c=a+b`**（64 次排队 + 1 次 sync） | H2D → **PTX Add** → D2H |
+| 昇腾 | **异步 `aclnnAdd` 真 Add**（64 次排队 + sync）；若 `aclnnAdd` 失败则回退 D2D copy | H2D → **aclnnAdd** → D2H（失败回退 D2D copy） |
+| XPU | **异步 D2D copy**（`xpu_memcpy`，64 次排队 + sync） | H2D → **D2D copy** → D2H |
+| PPU | **异步 D2D copy**（`hggcMemcpyAsync`，64 次排队 + sync） | H2D → **D2D copy** → D2H |
+
+两个维度会造成差异：
+
+1. **Add vs copy**：CUDA/昇腾做的是「真 Add 算子」，XPU/PPU 目前是「D2D 拷贝」替代（因为还没接入 XPU/PPU 的 kernel 下发 API——它们其实都有：XPU 有 `xpu_launch_async`、PPU 有 `hggcLaunchKernel`，只是需要一个平台编译好的 kernel 才能用）。所以 launch 的「一次下发」在 CUDA/昇腾是 kernel 下发，在 XPU/PPU 是拷贝下发，**量纲不同**。
+
+2. **昇腾的条件回退**：昇腾在 `aclnnAdd` 报错（如 CANN 8.x 的 561103）时会**自动退到 D2D copy**。所以「两台昇腾」也可能一个走真 Add、一个走 copy，对比前要确认各自 `device_check` 里有没有走回退（看运行日志里的 `[warn] aclnnAdd ... falls back to D2D memcpy`）。
+
+**结论**：跨后端比 launch/operator 时，**只有「同口径」的才能比**——即 CUDA↔昇腾（都是真 Add）可互比，XPU↔PPU（都是 D2D copy）可互比；CUDA 和 PPU 这两个场景不能直接比。要完全统一，需要给 XPU/PPU 接入各自平台的 Add kernel 下发（对应 CUDA 的 PTX、昇腾的 `aclnnAdd`；两者 runtime 都已有 `xpu_launch_async` / `hggcLaunchKernel`，缺的只是一段平台编译好的 Add kernel）。
 
 不单独做的项（刻意合并或排除）：
 

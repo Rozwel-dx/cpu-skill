@@ -1176,6 +1176,16 @@ static int xpu_do_copy(void *dst, const void *src, size_t n, int kind) {
     return xpu_do_wait();
 }
 
+/* Async copy without a wait: lets the launch/operator scenes queue N dispatches
+ * and drain them with one device_sync(), matching the CUDA/Ascend structure. */
+static int xpu_do_copy_async(void *dst, const void *src, size_t n, int kind) {
+    if (g_xpu_flavor == XPU_FLAVOR_INTEL)
+        return zeCommandListAppendMemoryCopy(g_ze_list, dst, src, n, NULL, 0, NULL) == ZE_SUCCESS ? 0 : -1;
+    if (!xpu_memcpy)
+        return -1;
+    return xpu_memcpy(dst, src, (uint64_t)n, kind) == 0 ? 0 : -1;
+}
+
 static int xpu_learn_kinds(void) {
     if (g_xpu_flavor == XPU_FLAVOR_INTEL) {
         g_xpu_h2d = g_xpu_d2h = g_xpu_d2d = 0;
@@ -1762,7 +1772,7 @@ int device_launch_once(void) {
         return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
     }
     if (g_kind == DEV_XPU)
-        return xpu_do_copy(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), g_xpu_d2d);
+        return xpu_do_copy_async(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), g_xpu_d2d);
     if (g_kind == DEV_PPU) {
         size_t n = (size_t)LAUNCH_N * sizeof(float);
         if (hggcMemcpyAsync)
@@ -1947,7 +1957,7 @@ int device_operator_once(void) {
         return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
     }
     if (g_kind == DEV_XPU)
-        return xpu_do_copy(g_op_c, g_op_a, g_op_nelem * sizeof(float), g_xpu_d2d);
+        return xpu_do_copy_async(g_op_c, g_op_a, g_op_nelem * sizeof(float), g_xpu_d2d);
     if (g_kind == DEV_PPU) {
         size_t n = g_op_nelem * sizeof(float);
         if (hggcMemcpyAsync)
