@@ -7,6 +7,20 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Recorded in every JSON so compare.py can prove both sides used the same
+ * build policy (README: --native must be on for both sides or neither). */
+#ifndef HB_CC
+#if defined(__clang__)
+#define HB_CC "clang " __VERSION__
+#elif defined(__GNUC__)
+#define HB_CC "gcc " __VERSION__
+#elif defined(__TINYC__)
+#define HB_CC "tcc"
+#else
+#define HB_CC "unknown"
+#endif
+#endif
+
 static uint64_t nsec_of(clockid_t id) {
     struct timespec ts;
     clock_gettime(id, &ts);
@@ -17,10 +31,11 @@ static void usage(void) {
     fputs(
         "usage: host-cpu-bench --scene NAME [options]\n"
         "  --scene NAME       dataloader | h2d | d2h | preprocess | launch |\n"
-        "                     operator | tokenize | agent | all\n"
+        "                     operator | dispatch | tokenize | agent | all\n"
         "                     (speccpu is step 1; run it through ./run.sh)\n"
-        "  --backend NAME     cpu | auto | ascend | cuda | xpu | ppu   (default cpu; device scenes treat cpu as auto)\n"
-        "  --device N         only this GPU/NPU id (default -1 = first idle card)\n"
+        "  --backend NAME     cpu | auto | ascend/npu | cuda/gpu | xpu | ppu\n"
+        "                     (default cpu; device scenes treat cpu as auto)\n"
+        "  --device N         only this GPU/NPU/XPU/PPU id (default -1 = first idle card)\n"
         "  --cpu N            bind this physical CPU (default 0, -1 = no bind)\n"
         "  --iters N          timed iterations (default 20)\n"
         "  --warmup N         warmup iterations (default 1)\n"
@@ -29,11 +44,14 @@ static void usage(void) {
         "  --label NAME       label stored in JSON (default: hostname)\n"
         "  --busy-pct N       warn if bound CPU is busier than N% before run (default 5)\n"
         "  --fail-if-busy     exit 3 when the idle check warns\n"
+        "  --native           record that the binary was built with -march=native\n"
+        "  --allow-copy-fallback  allow launch/operator to use an async D2D copy\n"
+        "                     when no real Add kernel exists (method=copy)\n"
         "  --list             print scenes and exit\n"
         "  -v                 verbose\n"
         "\n"
         "Score is wall seconds / rate. IPC, miss_rate, mhz, cpu_util explain only.\n"
-        "h2d/d2h/launch/operator need an idle card; otherwise exit 4 and do not run them.\n",
+        "h2d/d2h/launch/operator/dispatch need an idle card; otherwise exit 4.\n",
         stdout);
 }
 
@@ -69,6 +87,8 @@ struct run_rec {
     int step;
     char backend[16];
     char unit_name[16];
+    char method[16];
+    char host_mem[16];
     char pmu[16];
     char skip_reason[160];
     int skipped;
@@ -119,8 +139,18 @@ static void write_run_json(FILE *fp, const struct run_rec *r) {
             r->bind_cpu, r->n, r->c, r->h, r->w,
             (unsigned long long)r->iters, r->seconds, r->rate_mbs, r->units_s);
     json_str(fp, r->unit_name);
+    fprintf(fp, ",\n");
+    if (r->method[0]) {
+        fprintf(fp, "      \"method\": ");
+        json_str(fp, r->method);
+        fprintf(fp, ",\n");
+    }
+    if (r->host_mem[0]) {
+        fprintf(fp, "      \"host_mem\": ");
+        json_str(fp, r->host_mem);
+        fprintf(fp, ",\n");
+    }
     fprintf(fp,
-            ",\n"
             "      \"ipc\": %.3f,\n"
             "      \"miss_rate\": %.4f,\n"
             "      \"mhz\": %.1f,\n"
@@ -172,12 +202,17 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
         if (!device_ready()) {
             rec->skipped = 1;
             snprintf(rec->skip_reason, sizeof(rec->skip_reason), "%s",
-                     "no idle NPU/GPU");
+                     "no idle accelerator (NPU/GPU/XPU/PPU)");
             printf("result scene=%s skipped=1 reason=%s\n", sc->name, rec->skip_reason);
             return 4;
         }
         resolved_backend = device_backend_name();
         snprintf(rec->backend, sizeof(rec->backend), "%s", resolved_backend);
+    } else {
+        /* CPU scenes do not use a device; labeling them with the requested
+         * --backend would make cross-backend CPU JSON look device-specific. */
+        resolved_backend = "cpu";
+        snprintf(rec->backend, sizeof(rec->backend), "cpu");
     }
 
     printf("scene=%s step=%d kind=%s backend=%s cpu=%d n=%d c=%d h=%d w=%d iters=%llu warmup=%llu\n",
@@ -257,7 +292,7 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
         "ipc=%.3f miss_rate=%.4f mhz=%.1f cpu_util=%.3f pmu=%s "
         "cycles=%llu instructions=%llu misses=%llu refs=%llu "
         "bytes_in=%llu units=%llu checksum=%llu\n",
-        sc->name, sc->kind, cfg->backend, seconds, mbs, timed.unit_name, units_s,
+        sc->name, sc->kind, rec->backend, seconds, mbs, timed.unit_name, units_s,
         ipc, miss_rate, mhz, cpu_util, pmu_st,
         (unsigned long long)snap.cycles,
         (unsigned long long)snap.instructions,
@@ -267,6 +302,10 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
         (unsigned long long)timed.units_done,
         (unsigned long long)timed.checksum);
 
+    if (timed.method || timed.host_mem)
+        printf("scene_meta scene=%s method=%s host_mem=%s\n", sc->name,
+               timed.method ? timed.method : "-", timed.host_mem ? timed.host_mem : "-");
+
     printf(
         "score: compare rate_mbs (and seconds) across machines; "
         "ipc/miss_rate/mhz/cpu_util are explain-only\n");
@@ -274,6 +313,10 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
         printf("hint: cpu_util < 0.2 — likely waiting on device/IO, not a CPU-compute score\n");
 
     snprintf(rec->unit_name, sizeof(rec->unit_name), "%s", timed.unit_name ? timed.unit_name : "units");
+    if (timed.method)
+        snprintf(rec->method, sizeof(rec->method), "%s", timed.method);
+    if (timed.host_mem)
+        snprintf(rec->host_mem, sizeof(rec->host_mem), "%s", timed.host_mem);
     snprintf(rec->pmu, sizeof(rec->pmu), "%s", pmu_st);
     rec->bytes_in = timed.bytes_in;
     rec->units_done = timed.units_done;
@@ -325,6 +368,10 @@ int main(int argc, char **argv) {
                 return 2;
         } else if (!strcmp(argv[i], "--fail-if-busy"))
             fail_if_busy = 1;
+        else if (!strcmp(argv[i], "--native"))
+            cfg.native = 1;
+        else if (!strcmp(argv[i], "--allow-copy-fallback"))
+            cfg.allow_copy_fallback = 1;
         else if (!strcmp(argv[i], "--device") && i + 1 < argc) {
             if (parse_int(argv[++i], &cfg.device_id) != 0)
                 return 2;
@@ -370,6 +417,7 @@ int main(int argc, char **argv) {
     }
 
     hostinfo_print();
+    device_set_allow_copy_fallback(cfg.allow_copy_fallback);
     if (bind_cpu(cpu) != 0)
         return 1;
 
@@ -417,7 +465,7 @@ int main(int argc, char **argv) {
         if (device_acquire(cfg.backend, cfg.device_id, derr, sizeof(derr)) != 0) {
             fprintf(stderr, "[error] %s\n", derr[0] ? derr : "no idle NPU/GPU");
             fprintf(stderr,
-                    "[error] h2d/d2h/launch/operator not executed. "
+                    "[error] h2d/d2h/launch/operator/dispatch not executed. "
                     "Free a card (util<5%%, no compute process, used mem<10%% of capacity) "
                     "or omit those scenes.\n");
             device_rc = 4;
@@ -464,6 +512,9 @@ int main(int argc, char **argv) {
         json_str(fp, host);
         fprintf(fp, ",\n  \"machine\": ");
         json_str(fp, machine);
+        fprintf(fp, ",\n  \"build\": {\"native\": %s, \"cc\": ", cfg.native ? "true" : "false");
+        json_str(fp, HB_CC);
+        fprintf(fp, "}");
         fprintf(fp,
                 ",\n  \"idle_check\": {\"cpu\": %d, \"window_s\": 1.0, "
                 "\"busy_pct\": %.3f, \"threshold_pct\": %.3f, \"warn\": %s}",

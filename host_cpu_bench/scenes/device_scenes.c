@@ -25,8 +25,15 @@ static size_t tensor_bytes_f32(const struct scene_cfg *cfg) {
 static int need_device(struct scene_result *out) {
     if (device_ready())
         return 0;
-    fail_skip(out, "no idle NPU/GPU");
+    fail_skip(out, "no idle accelerator (NPU/GPU/XPU/PPU)");
     return -1;
+}
+
+/* The last prepare error carries the actionable hint (missing Add kernel, no
+ * async copy, aclnnAdd absent, ...). Fall back to a generic line if empty. */
+static const char *prepare_error(const char *fallback) {
+    const char *e = device_last_error();
+    return (e && e[0]) ? e : fallback;
 }
 
 int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out) {
@@ -45,6 +52,7 @@ int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out) {
         device_free(d);
         return fail_skip(out, "device/host alloc failed");
     }
+    out->host_mem = pinned ? "pinned" : "pageable";
     unsigned char *hb = h;
     for (size_t i = 0; i < n; i++)
         hb[i] = (unsigned char)(i * 131u);
@@ -87,6 +95,7 @@ int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out) {
         device_free(d);
         return fail_skip(out, "device/host alloc failed");
     }
+    out->host_mem = pinned ? "pinned" : "pageable";
     unsigned char *hb = h;
     for (size_t i = 0; i < n; i++)
         hb[i] = (unsigned char)(i * 17u);
@@ -124,7 +133,11 @@ int scene_launch(const struct scene_cfg *cfg, struct scene_result *out) {
     if (need_device(out) != 0)
         return 0;
     if (device_prepare_launch() != 0)
-        return fail_skip(out, "launch prepare failed (PTX JIT, aclnnAdd, or xpu copy)");
+        return fail_skip(out, prepare_error("launch prepare failed"));
+
+    out->method = device_launch_method();
+    /* Nominal bytes touched per dispatch: add reads two arrays, copy reads one. */
+    int arrays = (out->method && strcmp(out->method, "add") == 0) ? 3 : 2;
 
     uint64_t checksum = 0;
     uint64_t iters = cfg->iters;
@@ -143,7 +156,7 @@ int scene_launch(const struct scene_cfg *cfg, struct scene_result *out) {
     }
 
     out->iters_done = iters;
-    out->bytes_in = nlaunch * 3ull * sizeof(float);
+    out->bytes_in = nlaunch * (uint64_t)arrays * sizeof(float);
     out->units_done = nlaunch;
     out->checksum = checksum;
     return 0;
@@ -160,7 +173,7 @@ int scene_operator(const struct scene_cfg *cfg, struct scene_result *out) {
     size_t nelem = (size_t)n * (size_t)c * (size_t)h * (size_t)w;
     size_t bytes = nelem * sizeof(float);
     if (device_prepare_operator(nelem) != 0)
-        return fail_skip(out, "operator prepare failed (Add / xpu copy)");
+        return fail_skip(out, prepare_error("operator prepare failed"));
 
     float *ha = NULL, *hb = NULL, *hc = NULL;
     int p1 = 0, p2 = 0, p3 = 0;
@@ -172,6 +185,8 @@ int scene_operator(const struct scene_cfg *cfg, struct scene_result *out) {
         device_host_free(hc, p3);
         return fail_skip(out, "operator alloc failed");
     }
+    out->method = device_operator_method();
+    out->host_mem = (p1 && p2 && p3) ? "pinned" : "pageable";
     for (size_t i = 0; i < nelem; i++) {
         ha[i] = (float)((i * 131u) & 0xffffu) * (1.0f / 256.0f);
         hb[i] = (float)((i * 17u) & 0xffu) * (1.0f / 16.0f);
@@ -202,5 +217,37 @@ int scene_operator(const struct scene_cfg *cfg, struct scene_result *out) {
     device_host_free(ha, p1);
     device_host_free(hb, p2);
     device_host_free(hc, p3);
+    return 0;
+}
+
+int scene_dispatch(const struct scene_cfg *cfg, struct scene_result *out) {
+    memset(out, 0, sizeof(*out));
+    out->unit_name = "launches";
+    if (need_device(out) != 0)
+        return 0;
+    if (device_prepare_dispatch() != 0)
+        return fail_skip(out, prepare_error("dispatch prepare failed"));
+
+    out->method = "copy";
+
+    uint64_t checksum = 0;
+    uint64_t iters = cfg->iters;
+    uint64_t nlaunch = 0;
+    for (uint64_t t = 0; t < iters; t++) {
+        for (int k = 0; k < LAUNCHES_PER_ITER; k++) {
+            if (device_dispatch_once() != 0)
+                return fail_skip(out, "dispatch enqueue failed");
+            nlaunch++;
+        }
+        if (device_sync() != 0)
+            return fail_skip(out, "dispatch sync failed");
+        checksum += t;
+        checksum += nlaunch;
+    }
+
+    out->iters_done = iters;
+    out->bytes_in = nlaunch * 2ull * HOST_BENCH_LAUNCH_N * sizeof(float);
+    out->units_done = nlaunch;
+    out->checksum = checksum;
     return 0;
 }

@@ -46,18 +46,20 @@ Commands:
   help           本帮助
 
 Scenes (--scene):
-  speccpu | dataloader | h2d | d2h | preprocess | launch | operator | tokenize | agent | all
-  （all = 步骤 2-5 的 8 个 C 场景；speccpu 需单独 --scene speccpu）
+  speccpu | dataloader | h2d | d2h | preprocess | launch | operator | dispatch | tokenize | agent | all
+  （all = 步骤 2-5 的 9 个 C 场景；speccpu 需单独 --scene speccpu）
 
 run 通用参数:
   --scene NAME     场景名或 all
-  --backend NAME   cpu | auto | cuda | xpu | ascend | ppu   (设备场景把 cpu 当 auto)
+  --backend NAME   cpu | auto | cuda | gpu | xpu | ascend | npu | ppu   (设备场景把 cpu 当 auto)
   --device N       只用这张卡 (默认 -1 = 第一张空闲卡)
   --cpu N          绑这个逻辑核 (默认 0；-1 不绑；agent 里是 worker 起始核)
   --iters N        计时内迭代次数 (默认 20)
   --warmup N       计时前预热轮数 (默认 1)
   --n --c --h --w  形状 (默认 8 64 128 128；各场景含义见 README)
-  --native         用 -march=native 编译 (对比双方要同开同关)
+  --native         用 -march=native 编译，并把该事实写进 JSON (对比双方要同开同关)
+  --allow-copy-fallback  没有真 Add kernel 时允许 launch/operator 用 D2D 拷贝代替
+                   (JSON 记 method=copy，compare 不会把它和 method=add 混着打分)
   --busy-pct N     开跑前该核占用超过 N% 就告警 (默认 5)
   --fail-if-busy   告警时退出码 3，不压测
   --out FILE       落盘 JSON（report/compare 的输入）
@@ -69,12 +71,14 @@ SPEC CPU 2017 (步骤 1，仅 --scene speccpu 用):
   --spec-suite S   intspeed | fpspeed | intrate | fprate   (默认 intspeed 单核)
   --spec-iters N   runcpu 迭代次数 (默认 3，SPEC 需 ≥3 才计算比值)
   --spec-copies N  多拷贝数，仅 *rate 套件用 (默认 1)
+  --spec-timeout N runcpu 超时秒数 (默认 test 1800 / train 7200 / ref 21600，或 SPEC_TIMEOUT)
 
 torch 参数:  --label NAME  --out FILE  --iters N
 
 Examples:
   ./run.sh run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
-  ./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --size test --label w24 --out w24-spec.json
+  ./run.sh run --scene dispatch --backend auto --cpu 0 --label w24 --out w24-dispatch.json
+  ./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --spec-size test --label w24 --out w24-spec.json
   ./run.sh torch --label w24 --out w24-torch.json
   ./run.sh report w24.json
   ./run.sh compare w24.json xeon.json
@@ -87,7 +91,7 @@ cmd_run() {
   local OUT="" LABEL=""
   local BUSY_PCT="" FAIL_IF_BUSY=0
   local SPEC_SIZE="train" SPEC_SUITE="intspeed" SPEC_ROOT=""
-  local SPEC_ITERS="3" SPEC_COPIES="1" SPEC_NO_BUILD=0
+  local SPEC_ITERS="3" SPEC_COPIES="1" SPEC_NO_BUILD=0 SPEC_TIMEOUT_ARG=""
   local EXTRA=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -100,7 +104,8 @@ cmd_run() {
       --c) C="$2"; shift 2;;
       --h) H="$2"; shift 2;;
       --w) W="$2"; shift 2;;
-      --native) MARCH=native; shift;;
+      --native) MARCH=native; EXTRA+=(--native); shift;;
+      --allow-copy-fallback) EXTRA+=(--allow-copy-fallback); shift;;
       --out) OUT="$2"; EXTRA+=(--out "$2"); shift 2;;
       --label) LABEL="$2"; EXTRA+=(--label "$2"); shift 2;;
       --busy-pct) BUSY_PCT="$2"; EXTRA+=(--busy-pct "$2"); shift 2;;
@@ -111,6 +116,7 @@ cmd_run() {
       --spec-root) SPEC_ROOT="$2"; shift 2;;
       --spec-iters) SPEC_ITERS="$2"; shift 2;;
       --spec-copies) SPEC_COPIES="$2"; shift 2;;
+      --spec-timeout) SPEC_TIMEOUT_ARG="$2"; shift 2;;
       --spec-no-build) SPEC_NO_BUILD=1; shift;;
       --list) EXTRA+=(--list); shift;;
       -h|--help)
@@ -142,6 +148,7 @@ cmd_run() {
       SPEC_JSON=$(mktemp /tmp/host-cpu-bench-spec.XXXXXX.json)
     fi
     local SPEC_ARGS=(--suite "$SPEC_SUITE" --size "$SPEC_SIZE" --iters "$SPEC_ITERS" --copies "$SPEC_COPIES" --out "$SPEC_JSON")
+    [[ -n "$SPEC_TIMEOUT_ARG" ]] && SPEC_ARGS+=(--timeout "$SPEC_TIMEOUT_ARG")
     [[ -n "$LABEL" ]] && SPEC_ARGS+=(--label "$LABEL")
     [[ -n "$SPEC_ROOT" ]] && SPEC_ARGS+=(--root "$SPEC_ROOT")
     [[ -n "$BUSY_PCT" ]] && SPEC_ARGS+=(--busy-pct "$BUSY_PCT")

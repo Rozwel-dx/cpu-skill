@@ -52,7 +52,7 @@ GLOSSARY = [
     {
         "name": "units_s / unit_name",
         "role": "score",
-        "meaning": "业务单位速率：samples/s、tokens/s、batches/s、inits/s。",
+        "meaning": "业务单位速率：samples/s、tokens/s、batches/s、launches/s（launch/dispatch）、ops/s。",
         "how": "和 rate_mbs 同源（同一段墙钟）。看吞吐时用这个更直观。",
         "not": "不要把 tokens/s 和 samples/s 混成一个数。",
     },
@@ -102,7 +102,7 @@ GLOSSARY = [
         "name": "kind",
         "role": "gate",
         "meaning": "场景类别：spec / cpu / mt / torch / copy / launch / operator。",
-        "how": "单核场景 kind=cpu 进「单核 CPU 分」，多核场景 kind=mt（agent）进「多核分」，两者分开几何平均。kind=torch 是 torch eager 参照，不进任何总分。spec 是步骤 1 基线单独对比；copy/launch/operator 也按场景单独对比。",
+        "how": "单核场景 kind=cpu 进「单核 CPU 分」，多核场景 kind=mt（agent）进「多核分」，两者分开几何平均。kind=torch 是 torch eager 参照，不进任何总分。spec 是步骤 1 基线单独对比；copy/launch/operator 也按场景单独对比（launch 看真 Add 下发，dispatch 看四后端同一套 D2D 下发地板）。",
         "not": "不要把 SPEC 分数、预处理 MB/s、下发 us、以及单核/多核分合成一个数。",
     },
     {
@@ -127,10 +127,31 @@ GLOSSARY = [
         "not": "不是正确性测试套件，只保证两边跑的是同一条路径。",
     },
     {
+        "name": "method",
+        "role": "gate",
+        "meaning": "launch/operator 实际下发的东西：add（真 Add 算子）或 copy（异步 D2D 拷贝占位）。",
+        "how": "两边 method 相同才可打分。copy 只在 --allow-copy-fallback 时出现，且不与 add 互比。",
+        "not": "copy 的「一次下发」走拷贝引擎，和 kernel 下发不是同一量纲。",
+    },
+    {
+        "name": "host_mem",
+        "role": "gate",
+        "meaning": "计时内 H2D/D2H/operator 用的主机内存：pinned 或 pageable。",
+        "how": "两边必须同为 pinned（或同为 pageable）。pageable 会多一次驱动内部暂存，带宽偏低。",
+        "not": "pinned 申请失败自动退回 pageable 时，这一行会显示 pageable，成绩不能当 pinned 对比。",
+    },
+    {
+        "name": "build.native",
+        "role": "gate",
+        "meaning": "该二进制是否用 -march=native 编译。",
+        "how": "对比 CPU 场景（kind=cpu/mt）时两边必须同开或同关。",
+        "not": "一边 native、一边默认 -O3 时，比的是不同 ISA 代码，CPU 总分不可信。",
+    },
+    {
         "name": "device_check",
         "role": "gate",
         "meaning": "插卡场景开跑前的空闲卡检查：backend、device_id、util/进程/显存摘要。",
-        "how": "必须有空闲卡才执行 h2d/d2h/launch/operator。空闲 = 计算占用<5%、无 compute 进程、已用显存<容量的10%。GPU 用 nvidia-smi 或 xpu-smi，NPU 用 npu-smi。失败退出码 4，不跑这些场景。",
+        "how": "必须有空闲卡才执行 h2d/d2h/launch/operator/dispatch。空闲 = 计算占用<5%、无 compute 进程、已用显存<容量的10%。GPU 用 nvidia-smi 或 xpu-smi，NPU 用 npu-smi，PPU 用 ppu-smi。失败退出码 4，不跑这些场景。",
         "not": "显存剩余够用不算空闲。忙卡上的拷贝/下发会偏，本工具直接拒绝。",
     },
 ]
@@ -169,9 +190,11 @@ def rate_of(run: dict) -> float | None:
     if run.get("skipped"):
         return None
     if run.get("kind") == "spec":
+        # A SPEC run without a positive score (test size, invalid/partial run)
+        # is not comparable. Never fall back to 1/seconds: that would rank by
+        # compile time.
         spec = float(run.get("spec_score") or 0)
-        if spec > 0:
-            return spec
+        return spec if spec > 0 else None
     r = float(run.get("rate_mbs") or 0)
     if r > 0:
         return r
@@ -231,6 +254,17 @@ def comment_scene(scene: dict) -> list[str]:
             notes.append("该场景未跑：%s" % reasons[0])
         elif any(c.get("skipped") for c in scene.get("cpus") or []):
             notes.append("该场景尚未实现或后端缺失，没有成绩。")
+        return notes
+
+    for c in scene.get("cpus") or []:
+        if c.get("skipped"):
+            notes.append(
+                "%s 该场景未跑：%s" % (c.get("label"), c.get("skip_reason") or "unknown")
+            )
+            break
+
+    if scene.get("incompat"):
+        notes.append("不可直接对比：%s" % "；".join(scene["incompat"]))
         return notes
 
     ranked = [c for c in cpus if c.get("points") is not None]
@@ -319,10 +353,20 @@ def comment_scene(scene: dict) -> list[str]:
     elif kind == "copy":
         notes.append("拷贝场景（step=3）看 Host↔设备路径；cpu_util 低时应记为互连/DMA，而不是 CPU 弱。")
     elif kind == "launch":
-        notes.append("launch（step=4）看每次下发墙钟；不要和 GEMM 或 operator 整算子混成一个分。")
+        if name == "dispatch":
+            notes.append(
+                "dispatch（step=4）是四个后端同一套 async D2D 下发地板；它不测 Add，"
+                "看每次下发 us，不要和 launch（真 Add）混成一个分。"
+            )
+        else:
+            notes.append(
+                "launch（step=4）看每次下发墙钟；只有 method=add 之间可比，"
+                "不要和 dispatch（D2D 拷贝）或 operator 整算子混成一个分。"
+            )
     elif kind == "operator":
         notes.append(
             "operator（step=4）是完整 Add：H2D 输入 → 设备 Add → D2H。不是把其它场景串行拼接，也不代表 GEMM 算力。"
+            "method=copy 时中间那一步是 D2D 拷贝，不能和 method=add 混比。"
         )
     elif kind == "spec":
         notes.append(
@@ -363,14 +407,42 @@ def compare(reports: list[dict]) -> dict:
             str(r.get("backend") or "")
             for _, r in rows if r and r.get("backend")
         })
+        live = [r for _, r in rows if r and not r.get("skipped")]
+        kind = next((r.get("kind") for _, r in rows if r), "")
+
+        def gate_value(run: dict, key: str) -> str:
+            # Old JSONs predate these fields; "unknown" must not silently pair
+            # with a known method/host_mem, otherwise copy and add could be
+            # scored together.
+            return str(run.get(key) or "unknown")
+
+        methods = []
+        if kind in ("launch", "operator"):
+            methods = sorted({gate_value(r, "method") for r in live})
+        host_mems = []
+        if kind in ("copy", "operator"):
+            host_mems = sorted({gate_value(r, "host_mem") for r in live})
+        checksums = sorted({r.get("checksum") for r in live if r.get("checksum") is not None})
+        incompat = []
+        if len(methods) > 1:
+            incompat.append("method 不同（%s）" % " vs ".join(methods))
+        if len(host_mems) > 1:
+            incompat.append("host 内存类型不同（%s）" % " vs ".join(host_mems))
+        if len(checksums) > 1:
+            incompat.append("checksum 不同：两边执行路径/工作量不一致")
+        comparable = not incompat
         scene_out = {
             "scene": scene,
-            "kind": next((r.get("kind") for _, r in rows if r), ""),
+            "kind": kind,
             "work": {
                 "n": n, "c": c, "h": h, "w": w, "iters": iters,
                 "backend": "+".join(backends) if backends else "",
             },
             "best_rate_mbs": best,
+            "methods": methods,
+            "host_mems": host_mems,
+            "comparable": comparable,
+            "incompat": incompat,
             "cpus": [],
         }
         for rep, run in rows:
@@ -380,7 +452,7 @@ def compare(reports: list[dict]) -> dict:
                 )
                 continue
             rt = rate_of(run)
-            points = (100.0 * rt / best) if (rt is not None and best > 0) else None
+            points = (100.0 * rt / best) if (comparable and rt is not None and best > 0) else None
             entry = {
                 "label": rep["label"],
                 "missing": False,
@@ -388,9 +460,14 @@ def compare(reports: list[dict]) -> dict:
                 "skip_reason": run.get("skip_reason"),
                 "seconds": run.get("seconds"),
                 "rate_mbs": run.get("rate_mbs"),
+                "units_s": run.get("units_s"),
+                "method": run.get("method"),
+                "host_mem": run.get("host_mem"),
+                "checksum": run.get("checksum"),
                 "spec_score": run.get("spec_score"),
                 "spec_metric": run.get("spec_metric"),
                 "points": None if points is None else round(points, 1),
+                "incomparable": not comparable,
                 "explain": {
                     "ipc": run.get("ipc"),
                     "miss_rate": run.get("miss_rate"),
@@ -426,6 +503,7 @@ def compare(reports: list[dict]) -> dict:
                 "idle_check": rep.get("idle_check"),
                 "device_check": rep.get("device_check"),
                 "spec_check": rep.get("spec_check"),
+                "build": rep.get("build"),
             }
         )
     totals.sort(key=lambda x: (x["cpu_points"] is None, -(x["cpu_points"] or 0)))
@@ -434,6 +512,7 @@ def compare(reports: list[dict]) -> dict:
         "rule": "points = 100 * rate / best_rate_in_this_compare; "
         "single-core score = geometric mean of kind=cpu scenes with cpu_util>=0.2; "
         "multi-core score = geometric mean of kind=mt scenes with cpu_util>=1.0; "
+        "scenes with different method/host_mem/checksum get points=null; "
         "IPC/miss/mhz are explain-only",
         "glossary": GLOSSARY,
         "totals": totals,
@@ -509,6 +588,21 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
             print("           %s" % dc.get("detail"))
     if any(t.get("device_check") for t in cmp.get("totals") or []):
         print()
+    builds = [t for t in cmp.get("totals") or [] if t.get("build")]
+    if builds:
+        for t in builds:
+            b = t.get("build") or {}
+            print(
+                "  build  %s  native=%s cc=%s"
+                % (t.get("label"), b.get("native"), b.get("cc") or "?")
+            )
+        natives = {bool((t.get("build") or {}).get("native")) for t in builds}
+        if len(natives) > 1:
+            print(
+                "  WARN: 两边 -march=native 不同；CPU 场景（kind=cpu/mt）不可直接比，"
+                "请同开或同关后重跑"
+            )
+        print()
     for t in cmp.get("totals") or []:
         sc = t.get("spec_check") or {}
         if not sc:
@@ -523,10 +617,17 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
         print()
     for sc in cmp["scenes"]:
         w = sc["work"]
-        print(
+        hdr = (
             f"scene={sc['scene']} kind={sc['kind']} "
             f"shape={w['n']}x{w['c']}x{w['h']}x{w['w']} iters={w['iters']}"
         )
+        if sc.get("methods"):
+            hdr += " method=" + "+".join(sc["methods"])
+        if sc.get("host_mems"):
+            hdr += " host_mem=" + "+".join(sc["host_mems"])
+        print(hdr)
+        if sc.get("incompat"):
+            print("  不可直接对比: " + "; ".join(sc["incompat"]))
         for cpu in sc["cpus"]:
             if cpu.get("missing"):
                 print(f"  {cpu['label']}: missing")
@@ -536,6 +637,11 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                 continue
             ex = cpu.get("explain") or {}
             extra = f"  {cpu['note']}" if cpu.get("note") else ""
+            tag = ""
+            if cpu.get("method"):
+                tag += f" method={cpu['method']}"
+            if cpu.get("host_mem"):
+                tag += f" host_mem={cpu['host_mem']}"
             if sc.get("kind") == "spec":
                 spec_s = cpu.get("spec_score")
                 if mode == "compare":
@@ -550,12 +656,15 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
             elif mode == "compare":
                 print(
                     f"  {cpu['label']}: points={cpu['points']}  "
-                    f"rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}"
+                    f"rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}{tag}"
                 )
             else:
                 print(
-                    f"  {cpu['label']}: rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}"
+                    f"  {cpu['label']}: rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}{tag}"
                 )
+            us = cpu.get("units_s")
+            if sc.get("kind") in ("launch", "operator") and us:
+                print(f"           us/unit={1e6 / float(us):.2f}")
             print(
                 f"           解释  ipc={ex.get('ipc')}  miss_rate={ex.get('miss_rate')}  "
                 f"mhz={ex.get('mhz')}  cpu_util={ex.get('cpu_util')}  pmu={ex.get('pmu')}"

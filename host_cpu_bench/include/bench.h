@@ -7,14 +7,16 @@
 #include "device.h"
 
 struct scene_cfg {
-    const char *backend; /* cpu | auto | ascend | cuda | xpu | gpu */
+    const char *backend; /* cpu | auto | ascend/npu | cuda/gpu | xpu | ppu */
     const char *out_path;
     int n, c, h, w;
     uint64_t iters;
     uint64_t warmup;
     int verbose;
-    int device_id; /* -1 = first idle card */
-    int cpu;       /* bind CPU / first core of a multi-core range; -1 = no bind */
+    int device_id;          /* -1 = first idle card */
+    int cpu;                /* bind CPU / first core of a multi-core range; -1 = no bind */
+    int native;             /* built with -march=native (recorded for fair compare) */
+    int allow_copy_fallback; /* let launch/operator use an async D2D copy (method=copy) */
 };
 
 uint16_t host_f32_to_f16(float f);
@@ -24,11 +26,15 @@ void host_nhwc_f32_to_nchw_f16(const float *in, uint16_t *out,
 struct scene_result {
     uint64_t iters_done;
     uint64_t bytes_in;     /* payload bytes processed (all iters) */
-    uint64_t units_done;   /* samples / copies / launches */
-    const char *unit_name; /* "samples" | "copies" | "launches" */
+    uint64_t units_done;   /* samples / copies / launches / dispatches */
+    const char *unit_name; /* "samples" | "copies" | "launches" | "ops" */
     uint64_t checksum;
     int skipped;
     const char *skip_reason;
+    /* Device scenes only: what was actually dispatched, and which host memory
+     * class fed the copies. Two runs are comparable only when both match. */
+    const char *method;   /* "add" | "copy"; NULL for CPU scenes */
+    const char *host_mem; /* "pinned" | "pageable"; NULL when no host buffer is timed */
 };
 
 struct scene {
@@ -75,5 +81,6 @@ int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_launch(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_operator(const struct scene_cfg *cfg, struct scene_result *out);
+int scene_dispatch(const struct scene_cfg *cfg, struct scene_result *out);
 
 #endif

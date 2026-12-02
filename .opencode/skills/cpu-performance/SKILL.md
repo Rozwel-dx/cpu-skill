@@ -1,6 +1,6 @@
 ---
 name: cpu-performance
-description: Host CPU/device path bench for x86 vs ARM. ./run.sh run|torch|report|compare|glossary|list. CPU scenes (dataloader/preprocess/tokenize) scored single-core and agent serving micro-model scored multi-core (kind=mt); plus h2d/d2h/launch/operator on an idle CUDA/Ascend/XPU card (exit 4 if none). SPEC CPU 2017 step: source shrc + runcpu on an already-installed SPEC tree (ask user for the workdir; skip if absent).
+description: Host CPU/device path bench for x86 vs ARM. ./run.sh run|torch|report|compare|glossary|list. CPU scenes (dataloader/preprocess/tokenize) scored single-core and agent serving micro-model scored multi-core (kind=mt); plus h2d/d2h/launch/operator/dispatch on an idle CUDA/Ascend/XPU/PPU card (exit 4 if none). launch/operator require the same method (real Add) on both sides; dispatch is the aligned async-copy dispatch floor for all four backends. SPEC CPU 2017 step: source shrc + runcpu on an already-installed SPEC tree (ask user for the workdir; skip if absent).
 ---
 
 # Host CPU path bench
@@ -20,9 +20,10 @@ cd host_cpu_bench
 ./run.sh glossary
 ```
 
-Scenes: speccpu (step1) · dataloader (2) · h2d/d2h (3) · preprocess/launch/operator (4) · tokenize/agent (5).
+Scenes: speccpu (step1) · dataloader (2) · h2d/d2h (3) · preprocess/launch/operator/dispatch (4) · tokenize/agent (5).
 Score = `rate_mbs`. IPC/miss/mhz/cpu_util explain only.
 Two totals: single-core CPU (`kind=cpu`), multi-core serving (`kind=mt`, the `agent` scene).
 `agent` = concurrent serving micro-model: `--n` sessions pin to `--cpu..--cpu+n-1`, per turn encode + memory-bound decode + shared weights; sweep `--n` for scaling.
 Device scenes need an idle card (util<5%, 0 compute procs, used mem<10% capacity); otherwise exit 4.
+Cross-backend device comparison: `dispatch` is identical on CUDA/Ascend/XPU/PPU (async D2D x64 + sync); `h2d`/`d2h` compare only when `host_mem` matches; `launch`/`operator` compare only when `method=add` on both sides (XPU/PPU skip by default unless `HOST_CPU_BENCH_ADD_LIB` provider or explicit `--allow-copy-fallback`).
 Full text: `host_cpu_bench/README.md`.

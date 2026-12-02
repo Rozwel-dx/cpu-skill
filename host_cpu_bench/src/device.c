@@ -10,11 +10,12 @@
 #define UTIL_IDLE_MAX 5.0
 #define MEM_IDLE_MAX_MB 1024.0
 #define MEM_IDLE_FRAC 0.10
-#define LAUNCH_N 8
+#define LAUNCH_N HOST_BENCH_LAUNCH_N
 
 #define CUDA_SUCCESS 0
 #define CUDA_H2D 1
 #define CUDA_D2H 2
+#define CUDA_D2D 3
 #define ACL_SUCCESS 0
 #define ACL_H2D 1
 #define ACL_D2H 2
@@ -58,7 +59,25 @@ static void *g_op_a, *g_op_b, *g_op_c;
 static void *g_op_t_self, *g_op_t_other, *g_op_t_out;
 static size_t g_op_nelem;
 static int g_op_ready;
+static void *g_disp_src, *g_disp_dst;
+static int g_disp_ready;
+static const char *g_launch_method;
+static const char *g_op_method;
+static int g_allow_copy_fallback;
+static char g_last_err[256];
+static int g_ppu_async_pending;
+static int g_add_pending; /* a provider add was enqueued and not synced yet */
 static unsigned g_cuda_n;
+
+/* Optional out-of-tree Add provider (HOST_CPU_BENCH_ADD_LIB). */
+static void *g_add_lib;
+static int g_add_checked;
+static int g_add_ready;
+static int g_add_failed;
+static int (*hb_add_setup)(const struct hb_add_env *);
+static int (*hb_add_enqueue)(const void *, const void *, void *, unsigned);
+static int (*hb_add_sync)(void);
+static void (*hb_add_teardown)(void);
 
 static int (*cuInit)(unsigned);
 static int (*cuCtxGetCurrent)(void *);
@@ -79,6 +98,7 @@ static int (*cudaFree)(void *);
 static int (*cudaMallocHost)(void **, size_t);
 static int (*cudaFreeHost)(void *);
 static int (*cudaMemcpy)(void *, const void *, size_t, int);
+static int (*cudaMemcpyAsync)(void *, const void *, size_t, int, void *);
 static int (*cudaDeviceSynchronize)(void);
 static int (*cudaStreamCreate)(void **);
 static int (*cudaStreamDestroy)(void *);
@@ -150,6 +170,7 @@ static int (*aclrtFree)(void *);
 static int (*aclrtMallocHost)(void **, size_t);
 static int (*aclrtFreeHost)(void *);
 static int (*aclrtMemcpy)(void *, size_t, const void *, size_t, int);
+static int (*aclrtMemcpyAsync)(void *, size_t, const void *, size_t, int, void *);
 static int (*aclrtCreateStream)(void **);
 static int (*aclrtDestroyStream)(void *);
 static int (*aclrtSynchronizeStream)(void *);
@@ -173,6 +194,9 @@ static int (*hggcFree)(void *);
 static int (*hggcMemcpy)(void *, const void *, size_t, int);
 static int (*hggcMemcpyAsync)(void *, const void *, size_t, int, void *);
 static int (*hggcDeviceSynchronize)(void);
+static int (*hggcStreamSynchronize)(void *);
+static int (*hggc_host_alloc)(void **, size_t);
+static int (*hggc_host_free)(void *);
 
 static void *g_t_self, *g_t_other, *g_t_out, *g_alpha;
 static void *g_workspace;
@@ -207,6 +231,16 @@ const char *device_backend_name(void) {
     if (g_kind == DEV_PPU)
         return "ppu";
     return "none";
+}
+
+const char *device_launch_method(void) { return g_launch_method; }
+const char *device_operator_method(void) { return g_op_method; }
+const char *device_last_error(void) { return g_last_err; }
+
+void device_set_allow_copy_fallback(int on) { g_allow_copy_fallback = on ? 1 : 0; }
+
+static void set_last_err(const char *msg) {
+    snprintf(g_last_err, sizeof(g_last_err), "%s", msg ? msg : "");
 }
 
 static int run_cmd(const char *cmd, char *buf, size_t n) {
@@ -934,6 +968,7 @@ static int cuda_bind_syms(void) {
     cudaStreamCreate = (void *)sym(g_lib_rt, "cudaStreamCreate");
     cudaStreamDestroy = (void *)sym(g_lib_rt, "cudaStreamDestroy");
     cudaStreamSynchronize = (void *)sym(g_lib_rt, "cudaStreamSynchronize");
+    cudaMemcpyAsync = (void *)sym(g_lib_rt, "cudaMemcpyAsync");
     if (g_lib_drv) {
         cuInit = (void *)sym(g_lib_drv, "cuInit");
         cuCtxGetCurrent = (void *)sym(g_lib_drv, "cuCtxGetCurrent");
@@ -1104,6 +1139,10 @@ static int xpu_bind_klx(void) {
     xpu_stream_destroy = (void *)sym(g_lib_xpu, "xpu_stream_destroy");
     if (!xpu_set_device || !xpu_malloc || !xpu_free || !xpu_memcpy)
         return -1;
+    /* Without a real wait, "sync" would be a no-op and the copy scenes would
+     * time the enqueue only. Refuse instead of reporting that number. */
+    if (!xpu_wait)
+        return -1;
     return 0;
 }
 
@@ -1126,10 +1165,10 @@ static int xpu_bind_intel(void) {
     Z(zeMemFree);
     Z(zeCommandListCreateImmediate);
     Z(zeCommandListAppendMemoryCopy);
+    Z(zeCommandListHostSynchronize);
 #undef Z
     zeContextDestroy = (void *)sym(g_lib_xpu, "zeContextDestroy");
     zeCommandListDestroy = (void *)sym(g_lib_xpu, "zeCommandListDestroy");
-    zeCommandListHostSynchronize = (void *)sym(g_lib_xpu, "zeCommandListHostSynchronize");
     zeMemAllocHost = (void *)sym(g_lib_xpu, "zeMemAllocHost");
     return 0;
 }
@@ -1351,6 +1390,7 @@ static int ascend_bind_syms(void) {
     aclrtDestroyStream = (void *)sym(g_lib_acl, "aclrtDestroyStream");
     aclrtSynchronizeStream = (void *)sym(g_lib_acl, "aclrtSynchronizeStream");
     aclrtSynchronizeDevice = (void *)sym(g_lib_acl, "aclrtSynchronizeDevice");
+    aclrtMemcpyAsync = (void *)sym(g_lib_acl, "aclrtMemcpyAsync");
     g_lib_nnop = try_dl_named("libnnopbase.so");
     g_lib_opapi = try_dl_named("libopapi_math.so");
     if (!g_lib_opapi)
@@ -1398,6 +1438,18 @@ static int ppu_bind_syms(void) {
     hggcMalloc = (void *)sym(g_lib_ppu, "hggcMalloc");
     hggcFree = (void *)sym(g_lib_ppu, "hggcFree");
     hggcDeviceSynchronize = (void *)sym(g_lib_ppu, "hggcDeviceSynchronize");
+    hggcStreamSynchronize = (void *)sym(g_lib_ppu, "hggcStreamSynchronize");
+    /* Pinned host memory: same idea as cudaMallocHost / aclrtMallocHost.
+     * Try the CUDA-like names first; if none exist the copy scenes record
+     * host_mem=pageable instead of pretending it is pinned. */
+    hggc_host_alloc = (void *)sym(g_lib_ppu, "hggcMallocHost");
+    if (!hggc_host_alloc)
+        hggc_host_alloc = (void *)sym(g_lib_ppu, "hggcHostAlloc");
+    if (!hggc_host_alloc)
+        hggc_host_alloc = (void *)sym(g_lib_ppu, "hggcHostMalloc");
+    hggc_host_free = (void *)sym(g_lib_ppu, "hggcFreeHost");
+    if (!hggc_host_free)
+        hggc_host_free = (void *)sym(g_lib_ppu, "hggcHostFree");
     return 0;
 }
 
@@ -1571,8 +1623,8 @@ static int cuda_prepare_launch(void) {
 static int ascend_prepare_launch(void) {
     if (!aclCreateTensor || !aclCreateScalar || !aclnnAddGetWorkspaceSize || !aclnnAdd) {
         fprintf(stderr,
-                "[warn] CANN aclnnAdd unavailable; launch falls back to D2D memcpy "
-                "(aclnnAdd=%p GetWorkspaceSize=%p)\n",
+                "[warn] CANN aclnnAdd unavailable; D2D copy fallback needs "
+                "--allow-copy-fallback (aclnnAdd=%p GetWorkspaceSize=%p)\n",
                 (void *)aclnnAdd, (void *)aclnnAddGetWorkspaceSize);
         g_ascend_launch_memcpy = 1;
         return 0;
@@ -1588,7 +1640,7 @@ static int ascend_prepare_launch(void) {
     float alpha = 1.0f;
     g_alpha = aclCreateScalar(&alpha, ACL_FLOAT);
     if (!g_t_self || !g_t_other || !g_t_out || !g_alpha) {
-        fprintf(stderr, "[warn] aclCreateTensor/Scalar failed; launch falls back to D2D memcpy\n");
+        fprintf(stderr, "[warn] aclCreateTensor/Scalar failed; D2D copy fallback needs --allow-copy-fallback\n");
         g_ascend_launch_memcpy = 1;
         return 0;
     }
@@ -1596,7 +1648,7 @@ static int ascend_prepare_launch(void) {
     void *executor = NULL;
     int rc = aclnnAddGetWorkspaceSize(g_t_self, g_t_other, g_alpha, g_t_out, &ws, &executor);
     if (rc != ACL_SUCCESS) {
-        fprintf(stderr, "[warn] aclnnAddGetWorkspaceSize rc=%d; launch falls back to D2D memcpy\n", rc);
+        fprintf(stderr, "[warn] aclnnAddGetWorkspaceSize rc=%d; D2D copy fallback needs --allow-copy-fallback\n", rc);
         g_ascend_launch_memcpy = 1;
         return 0;
     }
@@ -1610,7 +1662,7 @@ static int ascend_prepare_launch(void) {
     }
     rc = aclnnAdd(g_workspace, ws, executor, g_stream);
     if (rc != ACL_SUCCESS) {
-        fprintf(stderr, "[warn] aclnnAdd rc=%d; launch falls back to D2D memcpy\n", rc);
+        fprintf(stderr, "[warn] aclnnAdd rc=%d; D2D copy fallback needs --allow-copy-fallback\n", rc);
         g_ascend_launch_memcpy = 1;
         return 0;
     }
@@ -1675,6 +1727,11 @@ int device_host_alloc(void **p, size_t n, int *pinned) {
             *pinned = 1;
         return 0;
     }
+    if (g_kind == DEV_PPU && hggc_host_alloc && hggc_host_alloc(p, n) == 0) {
+        if (pinned)
+            *pinned = 1;
+        return 0;
+    }
     *p = malloc(n);
     return *p ? 0 : -1;
 }
@@ -1682,16 +1739,33 @@ int device_host_alloc(void **p, size_t n, int *pinned) {
 void device_host_free(void *p, int pinned) {
     if (!p)
         return;
-    if (pinned && g_kind == DEV_CUDA && cudaFreeHost)
-        cudaFreeHost(p);
-    else if (pinned && g_kind == DEV_ASCEND && aclrtFreeHost)
-        aclrtFreeHost(p);
-    else if (pinned && g_kind == DEV_XPU && g_xpu_flavor == XPU_FLAVOR_INTEL && zeMemFree)
-        zeMemFree(g_ze_ctx, p);
-    else if (pinned && g_kind == DEV_XPU && xpu_host_free)
-        xpu_host_free(p);
-    else
-        free(p);
+    /* Pinned allocations must go back to the runtime that produced them. If a
+     * matching free symbol is missing, leak instead of calling free() on it. */
+    if (pinned && g_kind == DEV_CUDA) {
+        if (cudaFreeHost)
+            cudaFreeHost(p);
+        return;
+    }
+    if (pinned && g_kind == DEV_ASCEND) {
+        if (aclrtFreeHost)
+            aclrtFreeHost(p);
+        return;
+    }
+    if (pinned && g_kind == DEV_XPU) {
+        if (g_xpu_flavor == XPU_FLAVOR_INTEL) {
+            if (zeMemFree)
+                zeMemFree(g_ze_ctx, p);
+        } else if (xpu_host_free) {
+            xpu_host_free(p);
+        }
+        return;
+    }
+    if (pinned && g_kind == DEV_PPU) {
+        if (hggc_host_free)
+            hggc_host_free(p);
+        return;
+    }
+    free(p);
 }
 
 int device_h2d(void *d, const void *h, size_t n) {
@@ -1719,41 +1793,114 @@ int device_d2h(void *h, const void *d, size_t n) {
 }
 
 int device_sync(void) {
+    int rc = -1;
     if (g_kind == DEV_CUDA) {
         if (cudaStreamSynchronize && g_stream)
-            return cudaStreamSynchronize(g_stream) == CUDA_SUCCESS ? 0 : -1;
-        return cudaDeviceSynchronize() == CUDA_SUCCESS ? 0 : -1;
-    }
-    if (g_kind == DEV_ASCEND) {
+            rc = cudaStreamSynchronize(g_stream) == CUDA_SUCCESS ? 0 : -1;
+        else if (cudaDeviceSynchronize)
+            rc = cudaDeviceSynchronize() == CUDA_SUCCESS ? 0 : -1;
+    } else if (g_kind == DEV_ASCEND) {
         if (aclrtSynchronizeStream && g_stream)
-            return aclrtSynchronizeStream(g_stream) == ACL_SUCCESS ? 0 : -1;
-        if (aclrtSynchronizeDevice)
-            return aclrtSynchronizeDevice() == ACL_SUCCESS ? 0 : -1;
+            rc = aclrtSynchronizeStream(g_stream) == ACL_SUCCESS ? 0 : -1;
+        else if (aclrtSynchronizeDevice)
+            rc = aclrtSynchronizeDevice() == ACL_SUCCESS ? 0 : -1;
+    } else if (g_kind == DEV_XPU) {
+        rc = xpu_do_wait();
+    } else if (g_kind == DEV_PPU) {
+        /* Never assume async work completed. If no sync symbol exists and async
+         * copies were actually issued, fail instead of reporting enqueue time. */
+        if (hggcStreamSynchronize && g_stream)
+            rc = hggcStreamSynchronize(g_stream) == 0 ? 0 : -1;
+        else if (hggcDeviceSynchronize)
+            rc = hggcDeviceSynchronize() == 0 ? 0 : -1;
+        else if (!g_ppu_async_pending)
+            rc = 0; /* only synchronous hggcMemcpy was used */
+        else
+            rc = -1;
+        if (rc == 0)
+            g_ppu_async_pending = 0;
     }
-    if (g_kind == DEV_XPU)
-        return xpu_do_wait();
-    if (g_kind == DEV_PPU) {
-        if (hggcDeviceSynchronize)
-            return hggcDeviceSynchronize() == 0 ? 0 : -1;
-        return 0; /* no sync API: assume synchronous memcpy */
+    /* Only wait on the provider when it actually has an add in flight; calling
+     * it after a plain dispatch would add vendor-wide sync overhead to a
+     * microsecond-scale dispatch measurement. */
+    if (rc == 0 && g_add_ready && g_add_pending && hb_add_sync) {
+        rc = hb_add_sync() == 0 ? 0 : -1;
+        if (rc == 0)
+            g_add_pending = 0;
     }
-    return -1;
+    return rc;
+}
+
+/* Optional out-of-tree Add provider. 1 = ready, 0 = not configured,
+ * -1 = configured but broken (g_last_err says why). */
+static int add_provider_try(void) {
+    if (g_add_ready)
+        return 1;
+    if (g_add_failed)
+        return -1;
+    if (g_add_checked)
+        return 0;
+    g_add_checked = 1;
+    const char *path = getenv("HOST_CPU_BENCH_ADD_LIB");
+    if (!path || !path[0])
+        return 0;
+    g_add_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!g_add_lib) {
+        set_last_err("HOST_CPU_BENCH_ADD_LIB: dlopen failed (Add provider)");
+        g_add_failed = 1;
+        return -1;
+    }
+    hb_add_setup = (void *)sym(g_add_lib, "hb_add_setup");
+    hb_add_enqueue = (void *)sym(g_add_lib, "hb_add_enqueue");
+    hb_add_sync = (void *)sym(g_add_lib, "hb_add_sync");
+    hb_add_teardown = (void *)sym(g_add_lib, "hb_add_teardown");
+    if (!hb_add_setup || !hb_add_enqueue || !hb_add_sync) {
+        set_last_err("HOST_CPU_BENCH_ADD_LIB: missing hb_add_setup/hb_add_enqueue/hb_add_sync");
+        g_add_failed = 1;
+        return -1;
+    }
+    struct hb_add_env env;
+    memset(&env, 0, sizeof(env));
+    env.abi = HOST_BENCH_ADD_ABI;
+    env.backend = device_backend_name();
+    env.device_id = g_id;
+    env.stream = g_stream;
+    if (g_kind == DEV_XPU && g_xpu_flavor == XPU_FLAVOR_INTEL) {
+        env.context = g_ze_ctx;
+        env.device = g_ze_dev;
+    }
+    if (hb_add_setup(&env) != 0) {
+        set_last_err("HOST_CPU_BENCH_ADD_LIB: hb_add_setup failed");
+        g_add_failed = 1;
+        return -1;
+    }
+    g_add_ready = 1;
+    return 1;
 }
 
 int device_launch_once(void) {
     if (!g_launch_ready)
         return -1;
+    if (g_add_ready) {
+        if (hb_add_enqueue(g_launch_a, g_launch_b, g_launch_c, LAUNCH_N) != 0)
+            return -1;
+        g_add_pending = 1;
+        return 0;
+    }
     if (g_kind == DEV_CUDA) {
         g_cuda_n = (unsigned)LAUNCH_N;
         void *args[] = {&g_launch_a, &g_launch_b, &g_launch_c, &g_cuda_n};
-        if (cuLaunchKernel(g_cufn, 1, 1, 1, LAUNCH_N, 1, 1, 0, NULL, args, NULL) != CUDA_SUCCESS)
+        void *stream = g_stream ? g_stream : NULL;
+        if (cuLaunchKernel(g_cufn, 1, 1, 1, LAUNCH_N, 1, 1, 0, stream, args, NULL) != CUDA_SUCCESS)
             return -1;
         return 0;
     }
     if (g_kind == DEV_ASCEND) {
         if (g_ascend_launch_memcpy) {
             size_t n = (size_t)LAUNCH_N * sizeof(float);
-            return aclrtMemcpy(g_launch_c, n, g_launch_a, n, ACL_D2D) == ACL_SUCCESS ? 0 : -1;
+            return aclrtMemcpyAsync(g_launch_c, n, g_launch_a, n, ACL_D2D, g_stream) == ACL_SUCCESS
+                       ? 0
+                       : -1;
         }
         uint64_t ws = 0;
         void *executor = NULL;
@@ -1775,8 +1922,12 @@ int device_launch_once(void) {
         return xpu_do_copy_async(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), g_xpu_d2d);
     if (g_kind == DEV_PPU) {
         size_t n = (size_t)LAUNCH_N * sizeof(float);
-        if (hggcMemcpyAsync)
-            return hggcMemcpyAsync(g_launch_c, g_launch_a, n, PPU_D2D, NULL) == 0 ? 0 : -1;
+        if (hggcMemcpyAsync) {
+            if (hggcMemcpyAsync(g_launch_c, g_launch_a, n, PPU_D2D, NULL) != 0)
+                return -1;
+            g_ppu_async_pending = 1;
+            return 0;
+        }
         return hggcMemcpy(g_launch_c, g_launch_a, n, PPU_D2D) == 0 ? 0 : -1;
     }
     return -1;
@@ -1785,41 +1936,93 @@ int device_launch_once(void) {
 int device_prepare_launch(void) {
     if (g_launch_ready)
         return 0;
+    g_last_err[0] = 0;
     size_t bytes = (size_t)LAUNCH_N * sizeof(float);
-    if (device_malloc(&g_launch_a, bytes) != 0 ||
-        device_malloc(&g_launch_b, bytes) != 0 ||
-        device_malloc(&g_launch_c, bytes) != 0)
+    if (!g_launch_a && device_malloc(&g_launch_a, bytes) != 0) {
+        set_last_err("launch device alloc failed");
         return -1;
+    }
+    if (!g_launch_b && device_malloc(&g_launch_b, bytes) != 0) {
+        set_last_err("launch device alloc failed");
+        return -1;
+    }
+    if (!g_launch_c && device_malloc(&g_launch_c, bytes) != 0) {
+        set_last_err("launch device alloc failed");
+        return -1;
+    }
     float *tmp = NULL;
     int pin = 0;
-    if (device_host_alloc((void **)&tmp, bytes, &pin) != 0)
+    if (device_host_alloc((void **)&tmp, bytes, &pin) != 0) {
+        set_last_err("launch host alloc failed");
         return -1;
+    }
     for (int i = 0; i < LAUNCH_N; i++)
         tmp[i] = (float)(i + 1);
     int seed = device_h2d(g_launch_a, tmp, bytes) != 0 ||
                device_h2d(g_launch_b, tmp, bytes) != 0;
     device_host_free(tmp, pin);
-    if (seed)
+    if (seed) {
+        set_last_err("launch seed H2D failed");
         return -1;
-    if (g_kind == DEV_CUDA) {
-        if (cuda_prepare_launch() != 0)
-            return -1;
+    }
+
+    /* Make the CUDA primary context current before any provider runs too. */
+    if (g_kind == DEV_CUDA && cuda_prepare_launch() != 0) {
+        set_last_err("CUDA PTX JIT failed for the Add kernel");
+        return -1;
+    }
+
+    int prov = add_provider_try();
+    if (prov < 0)
+        return -1;
+    if (prov > 0) {
+        g_launch_method = "add";
+    } else if (g_kind == DEV_CUDA) {
+        g_launch_method = "add";
     } else if (g_kind == DEV_ASCEND) {
-        if (ascend_prepare_launch() != 0)
+        if (ascend_prepare_launch() != 0) {
+            set_last_err("Ascend launch prepare failed (aclnnAdd/workspace)");
             return -1;
-    } else if (g_kind == DEV_XPU) {
-        /* Tiny device copy is the in-tree launch; no PTX/aclnn on XPU. */
-    } else if (g_kind == DEV_PPU) {
-        /* Tiny D2D copy is the launch on PPU (no kernel launch API wired). */
-    } else
+        }
+        if (g_ascend_launch_memcpy) {
+            if (!g_allow_copy_fallback) {
+                set_last_err("aclnnAdd unavailable on this CANN; pass --allow-copy-fallback "
+                             "to measure the D2D copy path instead (method=copy)");
+                return -1;
+            }
+            if (!aclrtMemcpyAsync) {
+                set_last_err("aclrtMemcpyAsync unavailable; cannot measure the async copy path");
+                return -1;
+            }
+            g_launch_method = "copy";
+        } else {
+            g_launch_method = "add";
+        }
+    } else if (g_kind == DEV_XPU || g_kind == DEV_PPU) {
+        if (!g_allow_copy_fallback) {
+            set_last_err("no Add kernel wired for XPU/PPU; set "
+                         "HOST_CPU_BENCH_ADD_LIB=<provider.so> or pass "
+                         "--allow-copy-fallback (method=copy)");
+            return -1;
+        }
+        if (g_kind == DEV_PPU && !hggcMemcpyAsync) {
+            set_last_err("hggcMemcpyAsync unavailable; cannot measure the async copy path");
+            return -1;
+        }
+        g_launch_method = "copy";
+    } else {
+        set_last_err("unknown device backend");
         return -1;
+    }
     g_launch_ready = 1;
     if (device_launch_once() != 0) {
         g_launch_ready = 0;
+        set_last_err("first launch dispatch failed");
         return -1;
     }
     if (device_sync() != 0) {
         g_launch_ready = 0;
+        set_last_err("launch sync failed (no usable device sync API?)");
         return -1;
     }
     return 0;
@@ -1827,7 +2030,7 @@ int device_prepare_launch(void) {
 
 static int ascend_prepare_operator(size_t nelem) {
     if (!aclCreateTensor || !aclCreateScalar || !aclnnAddGetWorkspaceSize || !aclnnAdd) {
-        fprintf(stderr, "[warn] CANN aclnnAdd unavailable; operator falls back to D2D memcpy\n");
+        fprintf(stderr, "[warn] CANN aclnnAdd unavailable; D2D copy fallback needs --allow-copy-fallback\n");
         g_ascend_op_memcpy = 1;
         return 0;
     }
@@ -1851,7 +2054,7 @@ static int ascend_prepare_operator(size_t nelem) {
         g_alpha = aclCreateScalar(&alpha, ACL_FLOAT);
     }
     if (!g_op_t_self || !g_op_t_other || !g_op_t_out || !g_alpha) {
-        fprintf(stderr, "[warn] aclCreateTensor/Scalar failed; operator falls back to D2D memcpy\n");
+        fprintf(stderr, "[warn] aclCreateTensor/Scalar failed; D2D copy fallback needs --allow-copy-fallback\n");
         g_ascend_op_memcpy = 1;
         return 0;
     }
@@ -1860,7 +2063,7 @@ static int ascend_prepare_operator(size_t nelem) {
     int rc = aclnnAddGetWorkspaceSize(g_op_t_self, g_op_t_other, g_alpha, g_op_t_out,
                                       &ws, &executor);
     if (rc != ACL_SUCCESS) {
-        fprintf(stderr, "[warn] aclnnAddGetWorkspaceSize rc=%d; operator falls back to D2D memcpy\n", rc);
+        fprintf(stderr, "[warn] aclnnAddGetWorkspaceSize rc=%d; D2D copy fallback needs --allow-copy-fallback\n", rc);
         g_ascend_op_memcpy = 1;
         return 0;
     }
@@ -1875,7 +2078,7 @@ static int ascend_prepare_operator(size_t nelem) {
     }
     rc = aclnnAdd(g_workspace, ws, executor, g_stream);
     if (rc != ACL_SUCCESS) {
-        fprintf(stderr, "[warn] aclnnAdd rc=%d; operator falls back to D2D memcpy\n", rc);
+        fprintf(stderr, "[warn] aclnnAdd rc=%d; D2D copy fallback needs --allow-copy-fallback\n", rc);
         g_ascend_op_memcpy = 1;
         return 0;
     }
@@ -1887,6 +2090,7 @@ int device_prepare_operator(size_t nelem) {
         return -1;
     if (g_op_ready && g_op_nelem == nelem)
         return 0;
+    g_last_err[0] = 0;
     if (g_op_a) {
         device_free(g_op_a);
         device_free(g_op_b);
@@ -1898,23 +2102,63 @@ int device_prepare_operator(size_t nelem) {
     size_t bytes = nelem * sizeof(float);
     if (device_malloc(&g_op_a, bytes) != 0 ||
         device_malloc(&g_op_b, bytes) != 0 ||
-        device_malloc(&g_op_c, bytes) != 0)
+        device_malloc(&g_op_c, bytes) != 0) {
+        set_last_err("operator device alloc failed");
         return -1;
-    if (g_kind == DEV_CUDA) {
-        if (cuda_prepare_launch() != 0)
-            return -1;
+    }
+
+    /* Make the CUDA primary context current before any provider runs too. */
+    if (g_kind == DEV_CUDA && cuda_prepare_launch() != 0) {
+        set_last_err("CUDA PTX JIT failed for the Add kernel");
+        return -1;
+    }
+
+    int prov = add_provider_try();
+    if (prov < 0)
+        return -1;
+    if (prov > 0) {
+        g_op_method = "add";
+    } else if (g_kind == DEV_CUDA) {
+        g_op_method = "add";
     } else if (g_kind == DEV_ASCEND) {
-        if (ascend_prepare_operator(nelem) != 0)
+        if (ascend_prepare_operator(nelem) != 0) {
+            set_last_err("Ascend operator prepare failed (aclnnAdd/workspace)");
             return -1;
-    } else if (g_kind == DEV_XPU) {
-        /* Full-size D2D stands in for Add on XPU. */
-    } else if (g_kind == DEV_PPU) {
-        /* Full-size D2D stands in for Add on PPU. */
-    } else
+        }
+        if (g_ascend_op_memcpy) {
+            if (!g_allow_copy_fallback) {
+                set_last_err("aclnnAdd unavailable on this CANN; pass --allow-copy-fallback "
+                             "to measure the D2D copy path instead (method=copy)");
+                return -1;
+            }
+            if (!aclrtMemcpyAsync) {
+                set_last_err("aclrtMemcpyAsync unavailable; cannot measure the async copy path");
+                return -1;
+            }
+            g_op_method = "copy";
+        } else {
+            g_op_method = "add";
+        }
+    } else if (g_kind == DEV_XPU || g_kind == DEV_PPU) {
+        if (!g_allow_copy_fallback) {
+            set_last_err("no Add kernel wired for XPU/PPU; set "
+                         "HOST_CPU_BENCH_ADD_LIB=<provider.so> or pass "
+                         "--allow-copy-fallback (method=copy)");
+            return -1;
+        }
+        if (g_kind == DEV_PPU && !hggcMemcpyAsync) {
+            set_last_err("hggcMemcpyAsync unavailable; cannot measure the async copy path");
+            return -1;
+        }
+        g_op_method = "copy";
+    } else {
+        set_last_err("unknown device backend");
         return -1;
+    }
     g_op_ready = 1;
     if (device_operator_once() != 0 || device_sync() != 0) {
         g_op_ready = 0;
+        set_last_err("first operator dispatch failed");
         return -1;
     }
     return 0;
@@ -1923,6 +2167,12 @@ int device_prepare_operator(size_t nelem) {
 int device_operator_once(void) {
     if (!g_op_ready)
         return -1;
+    if (g_add_ready) {
+        if (hb_add_enqueue(g_op_a, g_op_b, g_op_c, (unsigned)g_op_nelem) != 0)
+            return -1;
+        g_add_pending = 1;
+        return 0;
+    }
     if (g_kind == DEV_CUDA) {
         g_cuda_n = (unsigned)g_op_nelem;
         unsigned block = 256;
@@ -1930,14 +2180,15 @@ int device_operator_once(void) {
         if (grid < 1)
             grid = 1;
         void *args[] = {&g_op_a, &g_op_b, &g_op_c, &g_cuda_n};
-        if (cuLaunchKernel(g_cufn, grid, 1, 1, block, 1, 1, 0, NULL, args, NULL) != CUDA_SUCCESS)
+        void *stream = g_stream ? g_stream : NULL;
+        if (cuLaunchKernel(g_cufn, grid, 1, 1, block, 1, 1, 0, stream, args, NULL) != CUDA_SUCCESS)
             return -1;
         return 0;
     }
     if (g_kind == DEV_ASCEND) {
         if (g_ascend_op_memcpy) {
             size_t n = g_op_nelem * sizeof(float);
-            return aclrtMemcpy(g_op_c, n, g_op_a, n, ACL_D2D) == ACL_SUCCESS ? 0 : -1;
+            return aclrtMemcpyAsync(g_op_c, n, g_op_a, n, ACL_D2D, g_stream) == ACL_SUCCESS ? 0 : -1;
         }
         uint64_t ws = 0;
         void *executor = NULL;
@@ -1960,8 +2211,12 @@ int device_operator_once(void) {
         return xpu_do_copy_async(g_op_c, g_op_a, g_op_nelem * sizeof(float), g_xpu_d2d);
     if (g_kind == DEV_PPU) {
         size_t n = g_op_nelem * sizeof(float);
-        if (hggcMemcpyAsync)
-            return hggcMemcpyAsync(g_op_c, g_op_a, n, PPU_D2D, NULL) == 0 ? 0 : -1;
+        if (hggcMemcpyAsync) {
+            if (hggcMemcpyAsync(g_op_c, g_op_a, n, PPU_D2D, NULL) != 0)
+                return -1;
+            g_ppu_async_pending = 1;
+            return 0;
+        }
         return hggcMemcpy(g_op_c, g_op_a, n, PPU_D2D) == 0 ? 0 : -1;
     }
     return -1;
@@ -1977,6 +2232,81 @@ int device_operator_roundtrip(const void *ha, const void *hb, void *hc, size_t b
     if (device_operator_once() != 0 || device_sync() != 0)
         return -1;
     return device_d2h(hc, g_op_c, bytes) != 0 || device_sync() != 0 ? -1 : 0;
+}
+
+/* Aligned dispatch floor: every backend enqueues one native async D2D copy of
+ * the same 8 floats and drains with one device_sync(). No kernel, no fallback:
+ * if a backend has no async copy there is no comparable number, so prepare
+ * fails instead of timing a synchronous memcpy. */
+int device_prepare_dispatch(void) {
+    if (g_disp_ready)
+        return 0;
+    g_last_err[0] = 0;
+    size_t bytes = (size_t)LAUNCH_N * sizeof(float);
+    if (!g_disp_src && device_malloc(&g_disp_src, bytes) != 0) {
+        set_last_err("dispatch device alloc failed");
+        return -1;
+    }
+    if (!g_disp_dst && device_malloc(&g_disp_dst, bytes) != 0) {
+        set_last_err("dispatch device alloc failed");
+        return -1;
+    }
+    float *tmp = NULL;
+    int pin = 0;
+    if (device_host_alloc((void **)&tmp, bytes, &pin) != 0) {
+        set_last_err("dispatch host alloc failed");
+        return -1;
+    }
+    for (int i = 0; i < LAUNCH_N; i++)
+        tmp[i] = (float)(i + 1);
+    int seed = device_h2d(g_disp_src, tmp, bytes);
+    device_host_free(tmp, pin);
+    if (seed != 0 || device_sync() != 0) {
+        set_last_err("dispatch seed H2D failed");
+        return -1;
+    }
+    if (g_kind == DEV_CUDA && !cudaMemcpyAsync) {
+        set_last_err("cudaMemcpyAsync unavailable; no comparable dispatch path");
+        return -1;
+    }
+    if (g_kind == DEV_ASCEND && !aclrtMemcpyAsync) {
+        set_last_err("aclrtMemcpyAsync unavailable; no comparable dispatch path");
+        return -1;
+    }
+    if (g_kind == DEV_PPU && !hggcMemcpyAsync) {
+        set_last_err("hggcMemcpyAsync unavailable; no comparable dispatch path");
+        return -1;
+    }
+    if (g_kind != DEV_CUDA && g_kind != DEV_ASCEND && g_kind != DEV_XPU && g_kind != DEV_PPU) {
+        set_last_err("unknown device backend");
+        return -1;
+    }
+    g_disp_ready = 1;
+    if (device_dispatch_once() != 0 || device_sync() != 0) {
+        g_disp_ready = 0;
+        set_last_err("first dispatch failed");
+        return -1;
+    }
+    return 0;
+}
+
+int device_dispatch_once(void) {
+    if (!g_disp_ready)
+        return -1;
+    size_t n = (size_t)LAUNCH_N * sizeof(float);
+    if (g_kind == DEV_CUDA)
+        return cudaMemcpyAsync(g_disp_dst, g_disp_src, n, CUDA_D2D, g_stream) == CUDA_SUCCESS ? 0 : -1;
+    if (g_kind == DEV_ASCEND)
+        return aclrtMemcpyAsync(g_disp_dst, n, g_disp_src, n, ACL_D2D, g_stream) == ACL_SUCCESS ? 0 : -1;
+    if (g_kind == DEV_XPU)
+        return xpu_do_copy_async(g_disp_dst, g_disp_src, n, g_xpu_d2d);
+    if (g_kind == DEV_PPU) {
+        if (hggcMemcpyAsync(g_disp_dst, g_disp_src, n, PPU_D2D, NULL) != 0)
+            return -1;
+        g_ppu_async_pending = 1;
+        return 0;
+    }
+    return -1;
 }
 
 static int open_runtime(int kind, int id, char *err, size_t errn) {
@@ -2053,12 +2383,12 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
         want_xpu = 1;
     } else if (!strcmp(backend, "xpu"))
         want_xpu = 1;
-    else if (!strcmp(backend, "ascend"))
+    else if (!strcmp(backend, "ascend") || !strcmp(backend, "npu"))
         want_asc = 1;
     else if (!strcmp(backend, "ppu"))
         want_ppu = 1;
     else {
-        snprintf(err, errn, "unknown --backend %s (use cpu|auto|cuda|xpu|ascend|ppu)", backend);
+        snprintf(err, errn, "unknown --backend %s (use cpu|auto|cuda|gpu|npu|ascend|xpu|ppu)", backend);
         set_check(err);
         return -1;
     }
@@ -2099,15 +2429,24 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
         }
     }
     if (!pick) {
+        /* Escape hatch for hosts whose vendor SMI cannot report utilization.
+         * It is honoured only when exactly one backend was requested, so it can
+         * never silently pick the wrong vendor. */
         const char *assume = getenv("HOST_CPU_BENCH_ASSUME_IDLE");
-        if (assume && assume[0] && assume[0] != '0' && device_id >= 0 && want_asc) {
+        int wanted = want_cuda + want_xpu + want_asc + want_ppu;
+        if (assume && assume[0] && assume[0] != '0' && device_id >= 0 && wanted == 1) {
             static struct cand forced;
             memset(&forced, 0, sizeof(forced));
-            forced.kind = DEV_ASCEND;
+            forced.kind = want_cuda ? DEV_CUDA : want_xpu ? DEV_XPU : want_asc ? DEV_ASCEND : DEV_PPU;
             forced.id = device_id;
             forced.idle = 1;
             snprintf(forced.note, sizeof(forced.note),
-                     "ascend npu%d assume-idle (host prechecked)", device_id);
+                     "%s dev%d assume-idle (host prechecked)",
+                     forced.kind == DEV_CUDA ? "cuda"
+                     : forced.kind == DEV_XPU ? "xpu"
+                     : forced.kind == DEV_ASCEND ? "ascend"
+                                                : "ppu",
+                     device_id);
             pick = &forced;
             snprintf(summary + strlen(summary),
                      sizeof(summary) - strlen(summary),
@@ -2117,7 +2456,7 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
     }
     if (!pick) {
         snprintf(err, errn,
-                 "no idle NPU/GPU (need util<%.0f%%, 0 compute procs, "
+                 "no idle accelerator (need util<%.0f%%, 0 compute procs, "
                  "HBM used < %.0f%% of capacity or <%gMB). %s",
                  UTIL_IDLE_MAX, MEM_IDLE_FRAC * 100.0, MEM_IDLE_MAX_MB, summary);
         return -1;
@@ -2171,6 +2510,12 @@ void device_release(void) {
     if (g_launch_c)
         device_free(g_launch_c);
     g_launch_a = g_launch_b = g_launch_c = NULL;
+    if (g_disp_src)
+        device_free(g_disp_src);
+    if (g_disp_dst)
+        device_free(g_disp_dst);
+    g_disp_src = g_disp_dst = NULL;
+    g_disp_ready = 0;
     if (g_op_a)
         device_free(g_op_a);
     if (g_op_b)
@@ -2178,6 +2523,15 @@ void device_release(void) {
     if (g_op_c)
         device_free(g_op_c);
     g_op_a = g_op_b = g_op_c = NULL;
+    /* Tear the provider down while its stream/context is still alive. */
+    if (g_add_ready && hb_add_teardown)
+        hb_add_teardown();
+    if (g_add_lib)
+        dlclose(g_add_lib);
+    g_add_lib = NULL;
+    g_add_ready = 0;
+    g_add_failed = 0;
+    g_add_checked = 0;
     if (g_kind == DEV_ASCEND) {
         if (g_stream && aclrtDestroyStream)
             aclrtDestroyStream(g_stream);
@@ -2201,6 +2555,11 @@ void device_release(void) {
     g_cufn = NULL;
     g_cumod = NULL;
     g_cuctx = NULL;
+    g_launch_method = NULL;
+    g_op_method = NULL;
+    g_ppu_async_pending = 0;
+    g_add_pending = 0;
+    g_last_err[0] = 0;
     g_ready = 0;
     g_launch_ready = 0;
     g_op_ready = 0;

@@ -7,8 +7,10 @@ kernel — which is what an actual torch program pays. Also does a device
 small-op and a device copy when a torch device backend (cuda/xpu/npu) is present.
 
 Emits host_cpu_bench JSON so `./run.sh compare` can read it alongside the C runs.
-Scene names: torch-cpu-op (kind=cpu), torch-dev-op (kind=operator),
-torch-dev-h2d / torch-dev-d2h (kind=copy).
+Scene names: torch-cpu-op (kind=cpu), torch-dev-op (kind=operator, method=add),
+torch-dev-h2d / torch-dev-d2h (kind=copy, host_mem=pageable). Keeping these
+fields means compare.py will not silently pair a pageable torch copy with a
+pinned C copy.
 """
 from __future__ import annotations
 
@@ -40,9 +42,10 @@ def _device(dev_name, dev_mod):
     return torch.device(f"{dev_name}:{dev_mod.current_device()}")
 
 
-def run_record(scene, kind, step, backend, seconds, bytes_in, units_done, unit_name, skipped=False, reason=""):
+def run_record(scene, kind, step, backend, seconds, bytes_in, units_done, unit_name,
+               skipped=False, reason="", method=None, host_mem=None):
     ok = seconds > 0 and not skipped
-    return {
+    rec = {
         "scene": scene,
         "kind": kind,
         "step": step,
@@ -63,6 +66,11 @@ def run_record(scene, kind, step, backend, seconds, bytes_in, units_done, unit_n
         "units_done": int(units_done) if not skipped else 0,
         "checksum": 0,
     }
+    if method:
+        rec["method"] = method
+    if host_mem:
+        rec["host_mem"] = host_mem
+    return rec
 
 
 def bench_cpu_op(iters: int):
@@ -148,14 +156,18 @@ def main() -> int:
     if dev_name:
         try:
             dt, b, u = bench_device_op(dev_name, dev_mod, max(1, args.iters // 10))
-            runs.append(run_record("torch-dev-op", "operator", 4, dev_name, dt, b, u, "ops"))
+            runs.append(run_record("torch-dev-op", "operator", 4, dev_name, dt, b, u, "ops",
+                                   method="add"))
             print(f"[torch] torch-dev-op({dev_name}) {u/dt:.0f} ops/s  {dt/u*1e6:.2f} us/op")
         except Exception as e:
             runs.append(run_record("torch-dev-op", "operator", 4, dev_name, 0, 0, 0, "ops", True, str(e)))
         for d in ("h2d", "d2h"):
             try:
                 dt, b, u = bench_device_copy(dev_name, dev_mod, d, 20)
-                runs.append(run_record(f"torch-dev-{d}", "copy", 3, dev_name, dt, b, u, "copies"))
+                # Source/destination host tensor is pageable; torch may stage
+                # internally, so record it rather than claiming pinned.
+                runs.append(run_record(f"torch-dev-{d}", "copy", 3, dev_name, dt, b, u, "copies",
+                                       host_mem="pageable"))
                 print(f"[torch] torch-dev-{d}({dev_name}) {b/dt/1e6:.1f} MB/s")
             except Exception as e:
                 runs.append(run_record(f"torch-dev-{d}", "copy", 3, dev_name, 0, 0, 0, "copies", True, str(e)))

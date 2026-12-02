@@ -5,19 +5,30 @@ No install, no ISO. The operator gives the SPEC tree (working directory); if
 it is not present on this host, speccpu is skipped (exit 5, or 0 with
 --allow-skip). This script only wraps the licensed runcpu that is already on
 the machine.
+
+Fairness rules enforced here:
+  * only a result file created by THIS run is accepted (no stale result reuse);
+  * a run must contain the expected number of benchmarks, all with a valid
+    ratio, otherwise it is reported as skipped instead of scored;
+  * `--spec-size test` is a build/run validation only and never produces a score;
+  * missing build deps are checked only after a SPEC tree is found, and
+    --allow-skip turns them into a skip (exit 0).
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -26,8 +37,15 @@ SUITES = ("intspeed", "fpspeed", "intrate", "fprate")
 SIZES = ("test", "train", "ref")
 SPEC_CPU2017_URL = "https://www.spec.org/cpu2017/"
 SPEC_ORDER_URL = "https://www.spec.org/order/"
+
+# CPU2017 ships 10 benchmarks per suite. A run with fewer rows is partial and is
+# not comparable, even if runcpu managed to print a mean.
+EXPECTED_BENCHMARKS = {"intspeed": 10, "fpspeed": 10, "intrate": 10, "fprate": 10}
+
+# Ref runs are much longer than test/train. --timeout / SPEC_TIMEOUT overrides.
+DEFAULT_TIMEOUT = {"test": 1800, "train": 7200, "ref": 21600}
+
 DEFAULT_ROOTS = [
-    Path("/home/s30027115/cpu2017"),
     Path("/opt/cpu2017"),
     Path("/opt/spec/cpu2017"),
     Path("/usr/cpu2017"),
@@ -60,11 +78,8 @@ def find_runcpu_on_path() -> Path | None:
     return root if is_spec_root(root) else None
 
 
-def find_existing_root(explicit: str | None) -> Path | None:
-    if explicit:
-        p = Path(explicit).expanduser().resolve()
-        return p if is_spec_root(p) else None
-    env = os.environ.get("SPEC") or os.environ.get("SPEC_CPU2017_ROOT")
+def find_existing_root() -> Path | None:
+    env = os.environ.get("SPEC_CPU2017_ROOT") or os.environ.get("SPEC")
     if env:
         p = Path(env).expanduser()
         if is_spec_root(p):
@@ -73,7 +88,7 @@ def find_existing_root(explicit: str | None) -> Path | None:
     if found:
         return found
     for p in DEFAULT_ROOTS:
-        if is_spec_root(p):
+        if is_spec_root(p.expanduser()):
             return p
     return None
 
@@ -91,9 +106,9 @@ def prompt_root() -> Path | None:
     return Path(s).expanduser().resolve()
 
 
-def ensure_root(args_root: str | None, allow_skip: bool) -> tuple[Path | None, dict]:
+def ensure_root() -> tuple[Path | None, dict]:
     info = {"installed": False, "root": "", "action": "missing"}
-    root = find_existing_root(args_root)
+    root = find_existing_root()
     if root:
         info.update(installed=True, root=str(root), action="found")
         log(f"found SPEC CPU 2017 at {root}")
@@ -125,6 +140,27 @@ def example_config_name() -> str:
     return "Example-gcc-linux-x86.cfg"
 
 
+def _add_fcommon(text: str) -> str:
+    """Append -fcommon to EXTRA_COPTIMIZE, keeping any trailing comment intact."""
+
+    def repl(m: re.Match) -> str:
+        head, rest = m.group(1), m.group(2)
+        hash_at = rest.find("#")
+        body, comment = (rest[:hash_at], rest[hash_at:]) if hash_at >= 0 else (rest, "")
+        if "-fcommon" not in body:
+            body = body.rstrip() + " -fcommon"
+        if comment:
+            return head + body + " " + comment.lstrip()
+        return head + body
+
+    new, n = re.subn(r"(?m)^(\s*EXTRA_COPTIMIZE\s*=)([^\n]*)$", repl, text)
+    if n == 0:
+        if not new.endswith("\n"):
+            new += "\n"
+        new += "EXTRA_COPTIMIZE = -fcommon\n"
+    return new
+
+
 def prepare_config(root: Path) -> str:
     cfgdir = root / "config"
     example = cfgdir / example_config_name()
@@ -136,23 +172,29 @@ def prepare_config(root: Path) -> str:
     dest = cfgdir / "host_cpu_bench.cfg"
     text = example.read_text(encoding="utf-8", errors="replace")
     prefix = gcc_prefix()
-    text = re.sub(r"%define\s+gcc_dir\s+\S+", f"%define gcc_dir {prefix}", text, count=1)
+    text = re.sub(
+        r"%define\s+gcc_dir\s+\S+",
+        lambda _m: f"%define gcc_dir {prefix}",
+        text,
+        count=1,
+    )
     if "%define gcc_dir" not in text:
         text = f"%define gcc_dir {prefix}\n" + text
+
     # GCC 10+ defaults to -fno-common; SPEC's 625.x264_s (ldecod_s) declares
     # `cfgparams` in a header (not extern), so it fails to link with
     # "multiple definition of `cfgparams'". -fcommon restores the pre-GCC-10
     # behavior and is the SPEC-recommended workaround.
-    if re.search(r"(?m)^\s*EXTRA_COPTIMIZE\s*=", text):
-        text = re.sub(r"(?m)(^\s*EXTRA_COPTIMIZE\s*=.*)$", r"\1 -fcommon", text)
-    else:
-        text += "\nEXTRA_COPTIMIZE = -fcommon\n"
+    text = _add_fcommon(text)
+
+    # Strict on purpose: a partial/invalid run must not produce a comparable
+    # score. Deps are prechecked and a failure is reported as skipped.
     extra = f"""
 # host_cpu_bench overrides
 default:
    reportable      = 1
-   mean_anyway     = 1
-   ignore_errors   = 1
+   mean_anyway     = 0
+   ignore_errors   = 0
    output_format   = text,csv
    teeout          = 1
    makeflags       = -j{max(1, os.cpu_count() or 1)}
@@ -166,74 +208,95 @@ default:
     return dest.name
 
 
-def newest_result(root: Path, suite: str) -> Path | None:
+def result_files(root: Path, suite: str, size: str) -> list[Path]:
+    """Result .txt files for exactly this suite+size, oldest first."""
     res = root / "result"
     if not res.is_dir():
-        return None
-    # SPEC result text files are named like CPU2017.009.intspeed.test.txt
-    files = list(res.glob(f"CPU2017.*.{suite}.*.txt")) + list(res.glob(f"*{suite}*.txt"))
-    if not files:
-        files = list(res.glob("CPU2017.*.txt"))
-    if not files:
-        return None
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return files[0]
+        return []
+    files = [p for p in res.glob(f"CPU2017.*.{suite}.{size}.txt") if p.is_file()]
+    files.sort(key=lambda p: p.stat().st_mtime)
+    return files
 
 
-def parse_result_txt(path: Path) -> dict:
+def parse_result_txt(path: Path, suite: str = "") -> dict:
     text = path.read_text(encoding="utf-8", errors="replace")
-    benches = []
+    benches_by_name: dict[str, dict] = {}
     score = None
     metric = None
 
-    # Results table row: "600.perlbench_s   4   27.4   2.14 ..." -> name, threads,
-    # run time, ratio. Require the integer threads column so we only hit the
-    # results table, not per-iteration run-time lines. The ratio is the value
-    # AFTER the run time; it is "--"/blank when SPEC marks the run invalid.
-    row = re.compile(r"^\s*(\d{3}\.[A-Za-z0-9_]+)\s+\d+\s+([0-9.]+)\s+([0-9.]+)")
+    # Results table row: "600.perlbench_s   1   27.4   12.1   *" (speed) or
+    # "600.perlbench_r   8   27.4   120" (rate). The 4th column is the ratio;
+    # it is "--"/"NC" for test runs or invalid runs, which we keep as None so
+    # a test run can still be validated by benchmark count.
+    row = re.compile(r"^\s*(\d{3}\.[A-Za-z0-9_]+)\s+(\d+)\s+([0-9.]+)\s+(\S+)")
     # Metric line: "SPECspeed2017_int_base" (or _peak) followed by a float.
     met = re.compile(
         r"(SPEC(?:speed|rate)2017_(?:int|fp)_(?:base|peak))\b[^\d]*?([0-9]+\.[0-9]+)"
     )
 
+    is_rate = suite.endswith("rate")
+
     for line in text.splitlines():
         m = met.search(line)
-        if m and m.group(1).endswith("_base"):
-            metric = m.group(1)
-            score = float(m.group(2))
+        if m:
+            name, value = m.group(1), float(m.group(2))
+            # --tune=base is what we pass; if a peak line also appears, prefer base.
+            if name.endswith("_base") or metric is None:
+                metric, score = name, value
         m = row.match(line)
         if m:
-            benches.append(
-                {
-                    "name": m.group(1),
-                    "seconds": float(m.group(2)),
-                    "copies": 1,
-                    "ratio": float(m.group(3)),
-                }
-            )
+            name = m.group(1)
+            token = m.group(4)
+            ratio = float(token) if re.fullmatch(r"\d+(?:\.\d+)?", token) else None
+            second = int(m.group(2))
+            entry = {
+                "name": name,
+                "seconds": float(m.group(3)),
+                "copies": second if is_rate else 1,
+                "threads": 1 if is_rate else second,
+                "ratio": ratio,
+            }
+            prev = benches_by_name.get(name)
+            if prev is None:
+                benches_by_name[name] = entry
+            elif prev.get("ratio") is None and ratio is not None:
+                # A summary row may appear before the run-time row; keep the
+                # row that actually carries a numeric ratio.
+                prev.update(seconds=entry["seconds"], ratio=ratio)
+
+    benches = list(benches_by_name.values())
 
     if score is None and benches:
         ratios = [b["ratio"] for b in benches if b.get("ratio") and b["ratio"] > 0]
         if ratios:
-            import math
-
             score = math.exp(sum(math.log(x) for x in ratios) / len(ratios))
             metric = metric or "geo_mean_ratio"
 
     # SPEC prints an "INVALID RUN" banner when the run isn't reportable
-    # (e.g. size=test, iterations<3, unknown flags). Surface the reasons so the
-    # operator understands why spec_score is 0.00 / ratios are "--".
+    # (test size, iterations<3, unknown flags). Surface the reasons so the
+    # operator understands why the run is skipped. For test size the banner is
+    # expected and is ignored by validate_run().
     invalid = ""
-    if "INVALID RUN" in text:
+    if "INVALID RUN" in text.upper():
+        lines = text.splitlines()
+        start = next(
+            (i for i, l in enumerate(lines) if "INVALID RUN" in l.upper()), None
+        )
         reasons = []
-        for line in text.splitlines():
-            s = line.strip()
-            if s.startswith("#") and s.endswith("#"):
-                inner = s.strip("#").strip()
-                if inner and "INVALID RUN" not in inner and not set(inner) <= set("=- "):
-                    reasons.append(inner)
-        if reasons:
-            invalid = "; ".join(reasons)
+        if start is not None:
+            for line in lines[start : start + 30]:
+                s = line.strip()
+                if s.startswith("#"):
+                    inner = s.lstrip("#").strip()
+                    if (
+                        inner
+                        and "INVALID RUN" not in inner.upper()
+                        and not set(inner) <= set("=- ")
+                    ):
+                        reasons.append(inner)
+                elif reasons:
+                    break
+        invalid = "; ".join(reasons[:10])
 
     return {
         "benchmarks": benches,
@@ -244,7 +307,58 @@ def parse_result_txt(path: Path) -> dict:
     }
 
 
-def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeout: int, no_build: bool = False) -> dict:
+def validate_run(parsed: dict, suite: str, size: str) -> str:
+    """Return "" when the run is comparable, else a human-readable reason.
+
+    test size is a build/run check: it only needs all benchmarks to have run,
+    not a ratio or a score (SPEC marks test runs INVALID on purpose).
+    """
+    if not parsed:
+        return "no result parsed"
+    benches = parsed.get("benchmarks") or []
+    expected = EXPECTED_BENCHMARKS.get(suite, 0)
+    if len(benches) != expected:
+        return f"ran {len(benches)}/{expected} benchmarks"
+    if size == "test":
+        return ""
+    if parsed.get("invalid"):
+        return f"invalid run: {parsed['invalid']}"
+    bad = [b["name"] for b in benches if not b.get("ratio") or b["ratio"] <= 0]
+    if bad:
+        return "no valid ratio for " + ", ".join(bad[:5])
+    metric = parsed.get("spec_metric")
+    if metric and metric != "geo_mean_ratio":
+        prefix = "SPECspeed2017_" if suite.endswith("speed") else "SPECrate2017_"
+        if not metric.startswith(prefix):
+            return f"result metric {metric} does not match suite {suite}"
+    if not (parsed.get("spec_score") or 0) > 0:
+        return "no SPEC score"
+    return ""
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Kill runcpu and the benchmark children, not just the bash wrapper."""
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def run_runcpu(
+    root: Path,
+    suite: str,
+    size: str,
+    iters: int,
+    copies: int,
+    timeout: int,
+    no_build: bool = False,
+) -> dict:
     cfg = prepare_config(root)
     shrc = root / "shrc"
     if not shrc.is_file():
@@ -259,39 +373,104 @@ def run_runcpu(root: Path, suite: str, size: str, iters: int, copies: int, timeo
     ]
     if no_build:
         runcpu_args.append("--nobuild")
-    runcpu_args.append(suite)
     if suite.endswith("rate"):
+        # Keep options before the suite; some runcpu versions treat a trailing
+        # token as a benchmark name.
         runcpu_args.append(f"--copies={copies}")
+    runcpu_args.append(suite)
     cmd = f"cd {shlex.quote(str(root))} && source ./shrc && runcpu " + " ".join(runcpu_args)
     log("+ " + cmd)
+    bash = os.environ.get("SPEC_BASH") or os.environ.get("BASH") or "bash"
+
+    before = {p.resolve(): p.stat().st_mtime_ns for p in result_files(root, suite, size)}
     t0 = time.time()
+    lines: list[str] = []
+    timed_out = False
+    proc: subprocess.Popen | None = None
+    run_end: float | None = None
     try:
-        proc = subprocess.run(
-            ["bash", "-c", cmd],
+        kwargs = {}
+        if os.name == "posix":
+            # New session so a timeout can kill the whole tree.
+            kwargs["preexec_fn"] = os.setsid
+        proc = subprocess.Popen(
+            [bash, "-c", cmd],
             cwd=str(root),
             text=True,
-            input="y\n" * 20,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=timeout,
+            **kwargs,
         )
-    except subprocess.TimeoutExpired:
-        raise
-    elapsed = time.time() - t0
+
+        def _reader() -> None:
+            assert proc is not None and proc.stdout is not None
+            for line in proc.stdout:
+                lines.append(line)
+                sys.stdout.write(line)
+                sys.stdout.flush()
+
+        reader = threading.Thread(target=_reader, daemon=True)
+        reader.start()
+        try:
+            if proc.stdin:
+                # Auto-answer runcpu's "Continue? [y/N]" style prompts.
+                proc.stdin.write("y\n" * 20)
+                proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group(proc)
+            proc.wait()
+        # Stop the clock when runcpu is done; draining the pipe/reader must not
+        # inflate runcpu_seconds (it can block on an orphaned child).
+        run_end = time.time()
+        reader.join(timeout=2)
+    finally:
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc)
+            proc.wait()
+
+    elapsed = (run_end if run_end is not None else time.time()) - t0
     log_path = root / "result" / "host_cpu_bench-runcpu.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(proc.stdout or "", encoding="utf-8", errors="replace")
-    sys.stdout.write((proc.stdout or "")[-12000:])
-    parsed = {"benchmarks": [], "spec_score": None, "spec_metric": None, "result_txt": ""}
-    txt = newest_result(root, suite)
+    log_path.write_text("".join(lines), encoding="utf-8", errors="replace")
+
+    # Only files created/updated by this invocation count. If runcpu failed
+    # before writing one, do not fall back to an older result.
+    now = []
+    for p in result_files(root, suite, size):
+        rp = p.resolve()
+        if rp not in before or p.stat().st_mtime_ns > before[rp]:
+            now.append(p)
+    txt = max(now, key=lambda p: p.stat().st_mtime) if now else None
+
+    parsed = {
+        "benchmarks": [],
+        "spec_score": None,
+        "spec_metric": None,
+        "result_txt": "",
+        "invalid": "",
+    }
     if txt:
-        parsed = parse_result_txt(txt)
-    parsed["seconds"] = elapsed
-    parsed["runcpu_rc"] = proc.returncode
+        parsed = parse_result_txt(txt, suite)
+    # Benchmark run time only: excludes compilation and harness overhead.
+    parsed["seconds"] = sum(float(b.get("seconds") or 0) for b in parsed["benchmarks"])
+    parsed["runcpu_seconds"] = elapsed
+    parsed["runcpu_rc"] = proc.returncode if proc else -1
     parsed["runcpu_log"] = str(log_path)
     parsed["config"] = cfg
-    if proc.returncode != 0 and not parsed.get("benchmarks"):
-        parsed["error"] = f"runcpu rc={proc.returncode}"
+    parsed["timed_out"] = timed_out
+    if timed_out:
+        parsed["error"] = f"runcpu timed out after {timeout}s"
+    elif not txt:
+        parsed["error"] = (
+            f"no new {suite}/{size} result file (runcpu rc="
+            f"{proc.returncode if proc else -1}); refusing to reuse an old result"
+        )
     return parsed
 
 
@@ -309,7 +488,7 @@ def skip_reason_text() -> str:
 def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
     score = None if not parsed else parsed.get("spec_score")
     seconds = 0.0 if not parsed else float(parsed.get("seconds") or 0)
-    units_s = float(score) if score else (1.0 / seconds if seconds > 0 else 0.0)
+    units_s = float(score) if score else 0.0
     return {
         "scene": "speccpu",
         "kind": "spec",
@@ -318,12 +497,14 @@ def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
         "skipped": skipped,
         "skip_reason": reason if skipped else None,
         "bind_cpu": -1,
-        "n": args.copies,
+        # copies only matter for *rate suites; --copies is ignored elsewhere.
+        "n": args.copies if args.suite.endswith("rate") else 1,
         "c": 0,
         "h": 0,
         "w": 0,
         "iters": args.iters,
         "seconds": seconds,
+        "runcpu_seconds": None if not parsed else parsed.get("runcpu_seconds"),
         "rate_mbs": 0.0,
         "units_s": units_s,
         "unit_name": "spec_ratio",
@@ -345,11 +526,18 @@ def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
         "spec_metric": None if not parsed else parsed.get("spec_metric"),
         "spec_config": None if not parsed else parsed.get("config"),
         "spec_result": None if not parsed else parsed.get("result_txt"),
+        "spec_runcpu_rc": None if not parsed else parsed.get("runcpu_rc"),
         "benchmarks": [] if not parsed else parsed.get("benchmarks") or [],
     }
 
 
-def write_report(path: Path, label: str, spec_check: dict, rec: dict, idle_check: dict | None = None) -> None:
+def write_report(
+    path: Path,
+    label: str,
+    spec_check: dict,
+    rec: dict,
+    idle_check: dict | None = None,
+) -> None:
     host, mach = host_ident()
     payload = {
         "schema": "host_cpu_bench/v1",
@@ -361,6 +549,7 @@ def write_report(path: Path, label: str, spec_check: dict, rec: dict, idle_check
     }
     if idle_check:
         payload["idle_check"] = idle_check
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log(f"wrote {path}")
 
@@ -372,6 +561,7 @@ def merge_reports(spec_path: Path, bench_path: Path, out_path: Path) -> None:
     bench["runs"] = runs
     if spec.get("spec_check"):
         bench["spec_check"] = spec["spec_check"]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(bench, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log(f"merged {spec_path} + {bench_path} -> {out_path}")
 
@@ -455,19 +645,34 @@ def check_deps(suite: str, arch: str) -> list:
     return missing
 
 
+def resolve_timeout(args) -> int:
+    if args.timeout is not None:
+        return args.timeout
+    env = os.environ.get("SPEC_TIMEOUT")
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            log(f"[warn] ignoring non-numeric SPEC_TIMEOUT={env!r}")
+    return DEFAULT_TIMEOUT[args.size]
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
     p = argparse.ArgumentParser(description="host_cpu_bench step 1: run installed SPEC CPU 2017")
-    p.add_argument("--root", default=os.environ.get("SPEC_CPU2017_ROOT") or "",
-                   help="SPEC working directory (contains bin/runcpu and shrc)")
+    p.add_argument("--root", default="",
+                   help="SPEC working directory (contains bin/runcpu and shrc); "
+                        "also SPEC_CPU2017_ROOT / SPEC env")
     p.add_argument("--suite", default="intspeed", choices=SUITES)
     p.add_argument("--size", default="train", choices=SIZES)
     p.add_argument("--iters", type=int, default=3)
     p.add_argument("--copies", type=int, default=1)
-    p.add_argument("--timeout", type=int, default=int(os.environ.get("SPEC_TIMEOUT", "10800")))
+    p.add_argument("--timeout", type=int, default=None,
+                   help="runcpu timeout seconds (default: test 1800 / train 7200 / ref 21600, "
+                        "or SPEC_TIMEOUT)")
     p.add_argument("--label", default="")
     p.add_argument("--out", type=Path, default=None)
     p.add_argument("--allow-skip", action="store_true")
@@ -489,10 +694,45 @@ def main() -> int:
         return 0
 
     arch = machine()
+
+    # An explicit --root that is wrong must be reported, not silently replaced
+    # by an env/default tree. A valid --root is used as-is.
+    if args.root:
+        explicit = Path(args.root).expanduser()
+        if not is_spec_root(explicit):
+            reason = f"invalid --root: {explicit} (need bin/runcpu and shrc)"
+            log(reason)
+            rec = build_run(None, True, reason, args)
+            if args.out:
+                write_report(
+                    args.out,
+                    args.label,
+                    {"installed": False, "root": str(explicit), "action": "invalid-root"},
+                    rec,
+                )
+            print(f"result scene=speccpu kind=spec step=1 skipped=1 reason={reason}")
+            return 2
+        root, spec_check = explicit, {
+            "installed": True,
+            "root": str(explicit),
+            "action": "user-input",
+        }
+    else:
+        # Find/verify the SPEC tree BEFORE checking compiler deps: on a host
+        # with no SPEC at all, speccpu should skip (5/0), not fail on gcc.
+        root, spec_check = ensure_root()
+    if not root:
+        rec = build_run(None, True, skip_reason_text(), args)
+        if args.out:
+            write_report(args.out, args.label, spec_check, rec)
+        print("result scene=speccpu kind=spec step=1 skipped=1 reason=%s" % rec["skip_reason"])
+        return 0 if args.allow_skip else 5
+
+    spec_check["suite"] = args.suite
+    spec_check["size"] = args.size
+
     missing = check_deps(args.suite, arch)
     if missing:
-        # Fail fast: running SPEC with a missing tool would waste time compiling
-        # and then produce an unusable (incomplete) score.
         for tool, why in missing:
             log(f"missing build dependency: {tool}  ({why})")
         reason = "missing build deps: " + ", ".join(f"{t}({w})" for t, w in missing)
@@ -501,24 +741,21 @@ def main() -> int:
             log(f"install: {cmd}")
         log("install them and re-run, otherwise those benchmarks fail to compile (CE) "
             "and the SPEC score is unusable.")
+        spec_check = {**spec_check, "action": "missing-deps"}
+        rec = build_run(None, True, reason, args)
         if args.out:
-            rec = build_run(None, True, reason, args)
-            write_report(args.out, args.label, {"action": "missing-deps"}, rec)
+            write_report(args.out, args.label, spec_check, rec)
         print(f"result scene=speccpu kind=spec step=1 skipped=1 reason={reason}")
-        return 6
+        return 0 if args.allow_skip else 6
 
-    root, spec_check = ensure_root(args.root or None, args.allow_skip)
-    label = args.label
-    if not root:
-        rec = build_run(None, True, skip_reason_text(), args)
-        if args.out:
-            write_report(args.out, label, spec_check, rec)
-        print("result scene=speccpu kind=spec step=1 skipped=1 reason=%s" % rec["skip_reason"])
-        return 0 if args.allow_skip else 5
-
-    spec_check["suite"] = args.suite
-    spec_check["size"] = args.size
-    log(f"runcpu suite={args.suite} size={args.size} iters={args.iters} copies={args.copies}")
+    timeout = resolve_timeout(args)
+    if args.iters < 3 and args.size != "test":
+        log(f"[warn] --iters={args.iters}: SPEC needs >=3 iterations for a reportable "
+            "score; this run will likely be marked invalid")
+    if args.copies != 1 and not args.suite.endswith("rate"):
+        log(f"[warn] --copies is ignored for {args.suite} (only *rate suites use copies)")
+    log(f"runcpu suite={args.suite} size={args.size} iters={args.iters} copies={args.copies} "
+        f"timeout={timeout}s")
 
     # Whole-system idle check: SPEC uses more than one core (OpenMP threads, or
     # many copies for *rate), so sample the aggregate, not a single core.
@@ -538,47 +775,59 @@ def main() -> int:
             if args.fail_if_busy:
                 rec = build_run(None, True, f"system busy {busy:.2f}% > {args.busy_pct:.1f}%", args)
                 if args.out:
-                    write_report(args.out, label, spec_check, rec, idle_check)
+                    write_report(args.out, args.label, spec_check, rec, idle_check)
                 print(f"result scene=speccpu kind=spec step=1 skipped=1 reason=system busy {busy:.2f}%")
                 return 3
     else:
         log("[warn] could not sample /proc/stat for idle check")
 
     try:
-        parsed = run_runcpu(root, args.suite, args.size, args.iters, args.copies, args.timeout, args.no_build)
-    except subprocess.TimeoutExpired:
-        rec = build_run(None, True, f"runcpu timed out after {args.timeout}s", args)
-        if args.out:
-            write_report(args.out, label, spec_check, rec, idle_check)
-        return 1
+        parsed = run_runcpu(
+            root, args.suite, args.size, args.iters, args.copies, timeout, args.no_build
+        )
     except Exception as e:
         rec = build_run(None, True, f"runcpu failed: {e}", args)
         if args.out:
-            write_report(args.out, label, spec_check, rec, idle_check)
+            write_report(args.out, args.label, spec_check, rec, idle_check)
         log(str(e))
-        return 1 if not args.allow_skip else 0
+        return 0 if args.allow_skip else 1
 
-    skipped = not parsed.get("benchmarks") and not parsed.get("spec_score")
-    reason = parsed.get("error") or ""
-    if skipped and parsed.get("invalid"):
-        reason = f"invalid run: {parsed['invalid']}"
+    validation = validate_run(parsed, args.suite, args.size)
+    failed = False
+    if parsed.get("timed_out"):
+        skipped = True
+        failed = True
+        reason = parsed.get("error") or f"runcpu timed out after {timeout}s"
+    elif args.size == "test":
+        # test is explicitly a build/run check; SPEC marks it INVALID on purpose.
+        skipped = True
+        reason = "SPEC test size only validates build/run; no score (use train/ref)"
+        if validation:
+            failed = True
+            reason = validation
+    else:
+        skipped = bool(validation)
+        failed = skipped
+        reason = parsed.get("error") or validation
+
     rec = build_run(parsed, skipped, reason, args)
-    rec["skip_reason"] = reason if skipped else None
     if args.out:
-        write_report(args.out, label, spec_check, rec, idle_check)
+        write_report(args.out, args.label, spec_check, rec, idle_check)
     print(
         "result scene=speccpu kind=spec step=1 skipped=%d "
-        "spec_score=%s spec_metric=%s seconds=%.3f size=%s suite=%s"
+        "spec_score=%s spec_metric=%s seconds=%.3f runcpu_seconds=%.3f size=%s suite=%s%s"
         % (
             1 if skipped else 0,
             rec.get("spec_score"),
             rec.get("spec_metric"),
             rec.get("seconds") or 0,
+            rec.get("runcpu_seconds") or 0,
             args.size,
             args.suite,
+            f" reason={reason}" if skipped else "",
         )
     )
-    if skipped and not args.allow_skip:
+    if failed and not args.allow_skip:
         return 1
     return 0
 
