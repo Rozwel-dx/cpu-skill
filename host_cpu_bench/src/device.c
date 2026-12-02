@@ -171,6 +171,7 @@ static int (*aclnnAdd)(void *, uint64_t, void *, void *);
 static int (*hggcMalloc)(void **, size_t);
 static int (*hggcFree)(void *);
 static int (*hggcMemcpy)(void *, const void *, size_t, int);
+static int (*hggcMemcpyAsync)(void *, const void *, size_t, int, void *);
 static int (*hggcDeviceSynchronize)(void);
 
 static void *g_t_self, *g_t_other, *g_t_out, *g_alpha;
@@ -1383,6 +1384,7 @@ static int ppu_bind_syms(void) {
     hggcMemcpy = (void *)sym(g_lib_ppu, "hggcMemcpy");
     if (!hggcMemcpy)
         return -1;
+    hggcMemcpyAsync = (void *)sym(g_lib_ppu, "hggcMemcpyAsync");
     hggcMalloc = (void *)sym(g_lib_ppu, "hggcMalloc");
     hggcFree = (void *)sym(g_lib_ppu, "hggcFree");
     hggcDeviceSynchronize = (void *)sym(g_lib_ppu, "hggcDeviceSynchronize");
@@ -1723,7 +1725,7 @@ int device_sync(void) {
     if (g_kind == DEV_PPU) {
         if (hggcDeviceSynchronize)
             return hggcDeviceSynchronize() == 0 ? 0 : -1;
-        return 0; /* hggcMemcpy is synchronous */
+        return 0; /* no sync API: assume synchronous memcpy */
     }
     return -1;
 }
@@ -1761,8 +1763,12 @@ int device_launch_once(void) {
     }
     if (g_kind == DEV_XPU)
         return xpu_do_copy(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), g_xpu_d2d);
-    if (g_kind == DEV_PPU)
-        return hggcMemcpy(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), PPU_D2D) == 0 ? 0 : -1;
+    if (g_kind == DEV_PPU) {
+        size_t n = (size_t)LAUNCH_N * sizeof(float);
+        if (hggcMemcpyAsync)
+            return hggcMemcpyAsync(g_launch_c, g_launch_a, n, PPU_D2D, NULL) == 0 ? 0 : -1;
+        return hggcMemcpy(g_launch_c, g_launch_a, n, PPU_D2D) == 0 ? 0 : -1;
+    }
     return -1;
 }
 
@@ -1942,8 +1948,12 @@ int device_operator_once(void) {
     }
     if (g_kind == DEV_XPU)
         return xpu_do_copy(g_op_c, g_op_a, g_op_nelem * sizeof(float), g_xpu_d2d);
-    if (g_kind == DEV_PPU)
-        return hggcMemcpy(g_op_c, g_op_a, g_op_nelem * sizeof(float), PPU_D2D) == 0 ? 0 : -1;
+    if (g_kind == DEV_PPU) {
+        size_t n = g_op_nelem * sizeof(float);
+        if (hggcMemcpyAsync)
+            return hggcMemcpyAsync(g_op_c, g_op_a, n, PPU_D2D, NULL) == 0 ? 0 : -1;
+        return hggcMemcpy(g_op_c, g_op_a, n, PPU_D2D) == 0 ? 0 : -1;
+    }
     return -1;
 }
 
