@@ -77,3 +77,21 @@ int bind_cpu(int cpu) {
     fprintf(stderr, "bind_cpu=%d pid=%d\n", cpu, (int)getpid());
     return 0;
 }
+
+int bind_cpu_range(int base, int count) {
+    if (base < 0)
+        return 0;
+    if (count < 1)
+        return -1;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < count; i++)
+        CPU_SET(base + i, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        perror("sched_setaffinity");
+        return -1;
+    }
+    fprintf(stderr, "bind_cpu=%d-%d pid=%d\n", base, base + count - 1,
+            (int)getpid());
+    return 0;
+}

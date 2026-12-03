@@ -78,7 +78,7 @@ GPU：`nvidia-smi`。NPU：`npu-smi`。PPU：`ppu-smi`。
 | `--spec-iters` | `3` | runcpu 迭代次数；SPEC 需要 ≥3 次才算出比值 |
 | `--spec-copies` | `1` | 仅 `*rate` 套件使用的 copies 数；`*speed` 会忽略 |
 | `--spec-timeout` | 按 size | runcpu 超时秒数：`test` 1800 / `train` 7200 / `ref` 21600；也可用 `SPEC_TIMEOUT` |
-| `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程。**`agent` 场景里 `--cpu` 是 worker 线程的起始核** |
+| `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程。**`agent` 场景里 `--cpu` 是 worker 线程的起始核，`run.sh` 会绑 `cpu..cpu+n-1` 整个区间** |
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
 | `--n --c --h --w` | `8 64 128 128` | 工作量。预处理是 NHWC 形状；其它场景有各自解释，见下表。对比时必须一致 |
@@ -251,7 +251,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 **测什么：** **多核** CPU 能力，用「并发 serving / agent 对话」的微观模型。每个 worker 线程是一个会话，每轮做主机侧真实会做的事：① BPE encode 自己的 prompt（compute-bound）；② decode `c` 步，每步把**共享只读权重**整个流式读一遍（memory-bound，模拟逐 token 读全模型）；③ 把 K/V 写进**本会话**的 cache（无锁，真实 serving 里各会话 KV 独立）。所有会话并发读同一份权重，共享 L3/DRAM 带宽就是真实的多会话瓶颈——不是人为加的锁。
 
-**怎么测：** 起 `n` 个 worker 线程，线程绑定到 `--cpu .. --cpu+n-1`（`--cpu -1` 不绑）。`c` = 每轮 decode 步数，`h*w` = prompt 字节数；权重 = `n*c*h*w` 个 float（默认 ~33.5MB，超过 L3 后就是 DRAM-bound 的 decode）。计时是整段 `pthread_create` → 全 join。
+**怎么测：** 起 `n` 个 worker 线程，线程绑定到 `--cpu .. --cpu+n-1`（`--cpu -1` 不绑）。`c` = 每轮 decode 步数，`h*w` = prompt 字节数；权重 = `n*c*h*w` 个 float（默认 ~33.5MB，超过 L3 后就是 DRAM-bound 的 decode）。计时是整段 `pthread_create` → 全 join。`run.sh --scene agent` 会把进程绑到整个 `cpu..cpu+n-1` 区间；`--scene all` 时其它场景仍绑单核，`main` 在 `agent` 计时前扩一次 mask。每个 worker 的 `pthread_setaffinity_np` 失败会直接 skip 并打印错误，不会静默留在单核上。
 
 **报什么：** `rate_mbs`（聚合权重流式读字节 / 墙钟，即聚合 decode 带宽）、`units_s`（tokens/s）。`cpu_util` >1 是正常（多核都在跑）。看扩展把 `--n` 从 1 扫到物理核数画 `rate_mbs` 曲线；`tokenize`（§2.9）是同工作量的单核 encode 参照。
 

@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,6 +45,7 @@ struct serving_worker {
     uint64_t iters;
     uint64_t ntok;
     uint64_t checksum;
+    int affinity_failed;
 };
 
 static void fill_prompt(unsigned char *text, size_t n) {
@@ -62,7 +64,13 @@ static void *serving_run(void *vp) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(w->base + w->tid, &set);
-        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        int rc = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "[error] agent tid=%d: pthread_setaffinity_np(cpu=%d) failed: %s\n",
+                    w->tid, w->base + w->tid, strerror(rc));
+            w->affinity_failed = 1;
+        }
     }
 
     const float *W = w->weights;
@@ -179,6 +187,26 @@ int scene_agent(const struct scene_cfg *cfg, struct scene_result *out) {
         pthread_create(&tids[i], NULL, serving_run, &workers[i]);
     for (int i = 0; i < nthreads; i++)
         pthread_join(tids[i], NULL);
+
+    int affinity_failed = 0;
+    for (int i = 0; i < nthreads; i++)
+        affinity_failed |= workers[i].affinity_failed;
+    if (affinity_failed) {
+        free(tids);
+        for (int i = 0; i < nthreads; i++) {
+            free(workers[i].prompt);
+            free(workers[i].cur);
+            free(workers[i].nxt);
+            free(workers[i].kv);
+        }
+        free(workers);
+        free(weights);
+        bpe_table_free(tab);
+        out->skipped = 1;
+        out->skip_reason =
+            "pthread_setaffinity_np failed (check cgroup cpuset / CPU range)";
+        return 0;
+    }
 
     uint64_t checksum = 0, ntok_all = 0;
     for (int i = 0; i < nthreads; i++) {

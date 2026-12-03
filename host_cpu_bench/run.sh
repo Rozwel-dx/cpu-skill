@@ -232,10 +232,14 @@ cmd_run() {
     printf '%s\n' "$STAMP" > .build-stamp
 
     local BIND=(env)
+    local BIND_SPEC="$CPU"
+    if [[ "$SCENE" == "agent" && "$CPU" != -1 && "$N" -gt 1 ]]; then
+      BIND_SPEC="$CPU-$((CPU + N - 1))"
+    fi
     if [[ "$CPU" != -1 ]] && command -v numactl >/dev/null 2>&1 && numactl --show >/dev/null 2>&1; then
-      BIND=(numactl --physcpubind="$CPU" --localalloc)
+      BIND=(numactl --physcpubind="$BIND_SPEC" --localalloc)
     elif [[ "$CPU" != -1 ]] && command -v taskset >/dev/null 2>&1; then
-      BIND=(taskset -c "$CPU")
+      BIND=(taskset -c "$BIND_SPEC")
     fi
 
     local C_SCENE="$SCENE"

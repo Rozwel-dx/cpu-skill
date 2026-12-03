@@ -198,6 +198,21 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
     cfg->cpu = cpu;
     rec_init(rec, sc, cfg, cpu);
 
+    /* agent pins one worker per CPU; expand the process mask to the whole
+     * range before the timed section so workers cannot fall back to the
+     * single --cpu core when the inherited mask is only that core. */
+    if (!strcmp(sc->name, "agent") && cfg->n > 1) {
+        if (bind_cpu_range(cpu, cfg->n) != 0) {
+            rec->skipped = 1;
+            snprintf(rec->skip_reason, sizeof(rec->skip_reason),
+                     "cannot bind agent workers to cpu %d..%d",
+                     cpu, cpu + cfg->n - 1);
+            printf("result scene=%s skipped=1 reason=%s\n", sc->name,
+                   rec->skip_reason);
+            return 0;
+        }
+    }
+
     const char *resolved_backend = cfg->backend;
     if (scene_uses_device(sc)) {
         if (!device_ready()) {

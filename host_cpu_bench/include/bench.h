@@ -50,6 +50,7 @@ const struct scene *scene_at(int i);
 void scene_list(void);
 
 int bind_cpu(int cpu);
+int bind_cpu_range(int base, int count);
 /* busy = user+nice+system+irq+softirq+steal. Returns -1 on failure. */
 double sample_cpu_busy_pct(int cpu, double window_s);
 void hostinfo_print(void);
