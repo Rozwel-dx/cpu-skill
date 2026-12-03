@@ -190,6 +190,12 @@ def main() -> int:
         "machine": platform.machine(),
         "runs": runs,
     }
+    try:
+        from hostinfo import collect as _collect_host_info
+
+        payload["host_info"] = _collect_host_info()
+    except Exception:
+        pass
     if args.out:
         args.out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"wrote {args.out}")

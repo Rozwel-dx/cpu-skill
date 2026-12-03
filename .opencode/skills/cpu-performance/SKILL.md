@@ -27,4 +27,5 @@ Two totals: single-core CPU (`kind=cpu`), multi-core serving (`kind=mt`, the `ag
 Device scenes need an idle card (util<5%, 0 compute procs, used mem<10% capacity); otherwise exit 4.
 Cross-backend device comparison: `dispatch` is identical on CUDA/Ascend/PPU (async D2D x64 + sync); `h2d`/`d2h` compare only when `host_mem` matches; `launch`/`operator` compare only when `method=add` on both sides (PPU skips by default unless `HOST_CPU_BENCH_ADD_LIB` provider or explicit `--allow-copy-fallback`); `graph` is 64-node Add graph replay and compares only with another `graph`. XPU is temporarily disabled; set `HOST_CPU_BENCH_ENABLE_XPU=1` to re-enable.
 PPU real Add: `providers/ppu_hb_add.cu`; `run.sh` auto-builds the provider for `launch`/`operator`/`graph` (manual: `bash providers/build_ppu.sh`, then set `HOST_CPU_BENCH_ADD_LIB`).
+Reports also carry `host_info` (CPU model/sockets/cores, DIMM size/speed, NUMA, governor) and `report`/`compare` print hardware differences before scores.
 Full text: `host_cpu_bench/README.md`.

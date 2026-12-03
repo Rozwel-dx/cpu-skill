@@ -74,6 +74,15 @@ ensure_ppu_provider() {
   fi
 }
 
+# Attach CPU/DIMM/NUMA/OS facts to a report so cross-machine comparisons can
+# explain differences without rerunning the benchmark.
+augment_hostinfo() {
+  local f="${1:-}"
+  [[ -n "$f" && -f "$f" ]] || return 0
+  py "$ROOT/hostinfo.py" --augment "$f" >/dev/null 2>&1 \
+    || echo "[warn] host_info augmentation failed for $f" >&2
+}
+
 usage() {
   cat <<'EOF'
 usage: ./run.sh <command> [args]
@@ -204,6 +213,7 @@ cmd_run() {
     SPEC_RC=$?
     set -e
     if [[ "$want_c" != 1 ]]; then
+      augment_hostinfo "$OUT"
       exit "$SPEC_RC"
     fi
   fi
@@ -277,10 +287,17 @@ cmd_run() {
     set -e
   fi
 
+  if [[ "$want_spec" != 1 ]]; then
+    augment_hostinfo "$OUT"
+  fi
+
   if [[ "$want_spec" == 1 && "$want_c" == 1 && -n "$OUT" && -n "$SPEC_JSON" && -n "$C_JSON" ]]; then
     py speccpu.py --merge "$SPEC_JSON" "$C_JSON" --merge-out "$OUT"
     rm -f "$SPEC_JSON" "$C_JSON"
     echo "wrote $OUT"
+  fi
+  if [[ "$want_spec" == 1 && "$want_c" == 1 ]]; then
+    augment_hostinfo "$OUT"
   fi
 
   if [[ "$C_RC" != 0 ]]; then

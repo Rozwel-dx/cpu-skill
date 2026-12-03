@@ -384,9 +384,37 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 计时：`CLOCK_MONOTONIC` 包住整个场景函数（含该次 run 内部的分配）。  
 `--warmup` 在计时外。`--iters` 是计时内循环。有效计算建议 ≥0.5–1 秒；差几个百分点时同一条 `run` 重复 3–5 次看中位数。
 
+### 3.1 `host_info`（CPU / 内存 / NUMA 硬件信息）
+
+`run.sh`、`speccpu.py`、`torch_ops.py` 会把 [hostinfo.py](hostinfo.py) 采集的 `host_info` 写进 JSON 顶层；`report`/`compare` 会打印一行摘要：
+
+```
+host_info  w22  Kunpeng-920  sockets=4 cores/socket=48 threads/core=1  cpus=192  numa=4
+           mem=943GiB  dimm=30x960.0GB DDR4@2666MT/s  gov=performance
+```
+
+字段：
+
+- `cpu`：model/vendor/architecture/sockets/cores_per_socket/threads_per_core/logical_cpus/numa_nodes/cache_kb/max_mhz/min_mhz/isa_flags；
+- `memory`：total/available/swap、hugepages、THP；`memory.dimms` 含 `dimm_count`、`total_gb`、`types`、`speeds_mts`（原始）、`configured_speeds_mts`（实际配置）、`channel_labels`、每条 DIMM 的 locator/size/type/speed/configured_speed/manufacturer/part/rank；
+- `numa`：每个节点的 `cpulist`、`mem_total_kb`、`distance`；
+- `cpu_clock`：governor、当前平均 MHz；
+- `os`：内核、发行版、glibc、gcc。
+
+`compare` 会对 CPU 型号、sockets/cores/threads、NUMA、内存总量、DIMM 总量/速度/类型、max MHz、governor 做差异告警；**这些是解释信息，不直接改分**（`build.native` 仍是硬门槛）。
+
+`dmidecode` 需要 root；没有权限或没装时 `memory.dimms.source` 会说明原因，其余字段照常。`channel_labels` 依赖 DMI locator 里是否带 `CHANNEL x`，部分机器为空。单独采集：
+
+```bash
+python3 hostinfo.py --json                 # 查看
+python3 hostinfo.py --augment report.json  # 给已有 JSON 补 host_info
+```
+
 ---
 
 ## 4. 公平对比
+
+比之前先保证：
 
 1. 同一 `--scene`、同一 `--n --c --h --w`、同一 `--iters`。  
 2. `--native` 两边同开或同关；JSON 的 `build.native` 必须一致。默认关 = 可移植 `-O3`，比的是同一份标量代码。  

@@ -608,6 +608,12 @@ def write_report(
     }
     if idle_check:
         payload["idle_check"] = idle_check
+    try:
+        from hostinfo import collect as _collect_host_info
+
+        payload["host_info"] = _collect_host_info()
+    except Exception:
+        pass
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log(f"wrote {path}")

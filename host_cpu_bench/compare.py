@@ -536,6 +536,7 @@ def compare(reports: list[dict]) -> dict:
                 "device_check": rep.get("device_check"),
                 "spec_check": rep.get("spec_check"),
                 "build": rep.get("build"),
+                "host_info": rep.get("host_info"),
             }
         )
     totals.sort(key=lambda x: (x["cpu_points"] is None, -(x["cpu_points"] or 0)))
@@ -563,6 +564,88 @@ def print_glossary() -> None:
         print(f"      怎么用: {g['how']}")
         print(f"      注意: {g['not']}")
         print()
+
+
+def host_info_summary(hi: dict) -> str:
+    """One-line human summary of host_info for report/compare."""
+    cpu = (hi or {}).get("cpu") or {}
+    mem = (hi or {}).get("memory") or {}
+    dimm = mem.get("dimms") or {}
+    clock = (hi or {}).get("cpu_clock") or {}
+    parts = []
+    if cpu.get("model"):
+        parts.append(str(cpu["model"]))
+    if cpu.get("sockets") or cpu.get("cores_per_socket") or cpu.get("threads_per_core"):
+        parts.append(
+            f"sockets={cpu.get('sockets') or '?'} "
+            f"cores/socket={cpu.get('cores_per_socket') or '?'} "
+            f"threads/core={cpu.get('threads_per_core') or '?'}"
+        )
+    if cpu.get("logical_cpus"):
+        parts.append(f"cpus={cpu['logical_cpus']}")
+    if cpu.get("numa_nodes"):
+        parts.append(f"numa={cpu['numa_nodes']}")
+    if mem.get("total_kb"):
+        parts.append(f"mem={float(mem['total_kb']) / 1024 / 1024:.0f}GiB")
+    if dimm.get("dimm_count"):
+        s = f"dimm={dimm['dimm_count']}x{dimm.get('total_gb') or '?'}GB"
+        if dimm.get("types"):
+            s += " " + "/".join(dimm["types"])
+        configured = dimm.get("configured_speeds_mts") or []
+        raw = dimm.get("speeds_mts") or []
+        if configured:
+            s += "@" + "/".join(str(x) for x in configured) + "MT/s"
+        elif raw:
+            s += "@" + "/".join(str(x) for x in raw) + "MT/s"
+        if configured and raw and sorted(set(raw)) != sorted(set(configured)):
+            s += "(raw " + "/".join(str(x) for x in raw) + ")"
+        parts.append(s)
+    if clock.get("governor"):
+        parts.append(f"gov={clock['governor']}")
+    return "  ".join(parts)
+
+
+def host_info_diffs(hosts: list[tuple[str, dict]]) -> list[str]:
+    """Differences worth reading before trusting a cross-machine comparison."""
+    if len(hosts) < 2:
+        return []
+
+    def vals(path: tuple[str, ...]):
+        out = {}
+        for label, hi in hosts:
+            cur = hi or {}
+            for key in path:
+                cur = (cur or {}).get(key) if isinstance(cur, dict) else None
+            out[label] = cur
+        return out
+
+    def _fmt(path: tuple[str, ...], value):
+        if path == ("memory", "total_kb") and isinstance(value, (int, float)):
+            return f"{float(value) / 1024 / 1024:.0f}GiB"
+        if isinstance(value, list):
+            return "/".join(str(x) for x in value) or "-"
+        return str(value)
+
+    diffs = []
+    for name, path in [
+        ("CPU model", ("cpu", "model")),
+        ("sockets", ("cpu", "sockets")),
+        ("cores/socket", ("cpu", "cores_per_socket")),
+        ("threads/core", ("cpu", "threads_per_core")),
+        ("NUMA nodes", ("cpu", "numa_nodes")),
+        ("memory total", ("memory", "total_kb")),
+        ("DIMM total", ("memory", "dimms", "total_gb")),
+        ("DIMM speed", ("memory", "dimms", "speeds_mts")),
+        ("DIMM configured speed", ("memory", "dimms", "configured_speeds_mts")),
+        ("DIMM type", ("memory", "dimms", "types")),
+        ("CPU max MHz", ("cpu", "max_mhz")),
+        ("CPU governor", ("cpu_clock", "governor")),
+    ]:
+        v = vals(path)
+        if len({repr(x) for x in v.values()}) > 1:
+            body = " vs ".join(f"{k}={_fmt(path, x)}" for k, x in v.items())
+            diffs.append(f"{name}: {body}")
+    return diffs
 
 
 def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
@@ -634,6 +717,22 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                 "  WARN: 两边 -march=native 不同；CPU 场景（kind=cpu/mt）不可直接比，"
                 "请同开或同关后重跑"
             )
+        print()
+    hosts = [
+        (t.get("label"), t.get("host_info"))
+        for t in cmp.get("totals") or []
+        if t.get("host_info")
+    ]
+    if hosts:
+        for label, hi in hosts:
+            summary = host_info_summary(hi or {})
+            if summary:
+                print(f"  host_info  {label}  {summary}")
+        diffs = host_info_diffs(hosts)
+        if diffs:
+            print("  WARN: 两台机器硬件口径不同（不直接改分，但会解释速率差异）：")
+            for d in diffs:
+                print(f"         {d}")
         print()
     for t in cmp.get("totals") or []:
         sc = t.get("spec_check") or {}
