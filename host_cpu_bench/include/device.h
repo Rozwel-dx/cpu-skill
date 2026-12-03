@@ -8,6 +8,9 @@ struct scene;
 /* Elements per launch ("launch") and per dispatch ("dispatch"). Kept equal on
  * every backend so the host-side dispatch cost is measured with the same work. */
 #define HOST_BENCH_LAUNCH_N 8
+/* Add nodes captured into one graph for the "graph" scene. Same node count on
+ * every backend so graph-replay cost is comparable. */
+#define HOST_BENCH_GRAPH_NODES 64
 
 int scene_uses_device(const struct scene *sc);
 
@@ -55,6 +58,13 @@ void device_set_allow_copy_fallback(int on);
  * primitive of every backend. Identical work on CUDA/Ascend/XPU/PPU. */
 int device_prepare_dispatch(void);
 int device_dispatch_once(void);
+
+/* Graph-mode dispatch (scene "graph"): build one graph with
+ * HOST_BENCH_GRAPH_NODES real Add nodes once (prepare), then time only
+ * graph replay + sync. CUDA uses CUDA Graph capture; Ascend uses
+ * aclmdlRICapture; PPU uses hggc stream capture + graph instantiate. */
+int device_prepare_graph(void);
+int device_graph_launch(void);
 
 /* Optional out-of-tree Add provider: HOST_CPU_BENCH_ADD_LIB=/path/libhbadd.so.
  *

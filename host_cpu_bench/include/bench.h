@@ -80,6 +80,7 @@ int scene_dataloader(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_launch(const struct scene_cfg *cfg, struct scene_result *out);
+int scene_graph(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_operator(const struct scene_cfg *cfg, struct scene_result *out);
 int scene_dispatch(const struct scene_cfg *cfg, struct scene_result *out);
 

@@ -20,7 +20,10 @@ source_cann() {
     /usr/local/Ascend/cann-8.5.1/set_env.sh \
     /usr/local/Ascend/cann-8.5.0/set_env.sh \
     /usr/local/Ascend/ascend-toolkit/set_env.sh \
-    /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+    /usr/local/Ascend/ascend-toolkit/latest/set_env.sh \
+    /usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/bin/setenv.bash \
+    /usr/local/Ascend/ascend-toolkit/latest/x86_64-linux/bin/setenv.bash \
+    /usr/local/Ascend/ascend-toolkit/latest/bin/setenv.bash
   do
     if [[ -n "$f" && -f "$f" ]]; then
       set +u
@@ -46,12 +49,13 @@ Commands:
   help           本帮助
 
 Scenes (--scene):
-  speccpu | dataloader | h2d | d2h | preprocess | launch | operator | dispatch | tokenize | agent | all
-  （all = 步骤 2-5 的 9 个 C 场景；speccpu 需单独 --scene speccpu）
+  speccpu | dataloader | h2d | d2h | preprocess | launch | graph | operator | dispatch | tokenize | agent | all
+  （all = 步骤 2-5 的 10 个 C 场景；speccpu 需单独 --scene speccpu）
 
 run 通用参数:
   --scene NAME     场景名或 all
-  --backend NAME   cpu | auto | cuda | gpu | xpu | ascend | npu | ppu   (设备场景把 cpu 当 auto)
+  --backend NAME   cpu | auto | cuda | gpu | ascend | npu | ppu   (设备场景把 cpu 当 auto)
+                   xpu 暂时停用；HOST_CPU_BENCH_ENABLE_XPU=1 可恢复
   --device N       只用这张卡 (默认 -1 = 第一张空闲卡)
   --cpu N          绑这个逻辑核 (默认 0；-1 不绑；agent 里是 worker 起始核)
   --iters N        计时内迭代次数 (默认 20)

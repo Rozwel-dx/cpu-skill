@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import socket
 import time
@@ -24,10 +25,18 @@ from pathlib import Path
 import torch
 
 
+def xpu_enabled() -> bool:
+    """XPU is temporarily out of scope; HOST_CPU_BENCH_ENABLE_XPU=1 restores it."""
+    v = os.environ.get("HOST_CPU_BENCH_ENABLE_XPU", "")
+    if not v:
+        return False
+    return v[0] not in "0nNfF"
+
+
 def detect_device():
     if torch.cuda.is_available():
         return "cuda", torch.cuda
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
+    if xpu_enabled() and hasattr(torch, "xpu") and torch.xpu.is_available():
         return "xpu", torch.xpu
     try:
         import torch_npu  # noqa: F401

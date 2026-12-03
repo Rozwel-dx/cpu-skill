@@ -53,6 +53,9 @@ static void *g_lib_ppu;
 static int g_xpu_flavor;
 static int g_xpu_h2d = 1, g_xpu_d2h = 2, g_xpu_d2d = 3;
 static void *g_stream;
+static void *g_graph;
+static void *g_graph_exec;
+static int g_graph_ready;
 static void *g_launch_a, *g_launch_b, *g_launch_c;
 static int g_launch_ready;
 static void *g_op_a, *g_op_b, *g_op_c;
@@ -103,6 +106,12 @@ static int (*cudaDeviceSynchronize)(void);
 static int (*cudaStreamCreate)(void **);
 static int (*cudaStreamDestroy)(void *);
 static int (*cudaStreamSynchronize)(void *);
+static int (*cudaStreamBeginCapture)(void *, int);
+static int (*cudaStreamEndCapture)(void *, void **);
+static int (*cudaGraphInstantiateWithFlags)(void **, void *, unsigned long long);
+static int (*cudaGraphLaunch)(void *, void *);
+static int (*cudaGraphExecDestroy)(void *);
+static int (*cudaGraphDestroy)(void *);
 
 static int (*xpu_set_device)(int);
 static int (*xpu_malloc)(void **, uint64_t, int);
@@ -183,6 +192,12 @@ static int (*aclDestroyScalar)(const void *);
 static int (*aclnnAddGetWorkspaceSize)(const void *, const void *, const void *,
                                        void *, uint64_t *, void **);
 static int (*aclnnAdd)(void *, uint64_t, void *, void *);
+static int (*aclSetAclOpExecutorRepeatable)(void *);
+static int (*aclDestroyAclOpExecutor)(void *);
+static int (*aclmdlRICaptureBegin)(void *, int);
+static int (*aclmdlRICaptureEnd)(void *, void **);
+static int (*aclmdlRIExecuteAsync)(void *, void *);
+static int (*aclmdlRIDestroy)(void *);
 
 /* HGGC PPU (ZW-M890P). Runtime lib is libhggcrt.so; only memcpy is needed for
  * the copy/roundtrip scenes; launch/operator fall back to a D2D copy like XPU. */
@@ -191,14 +206,29 @@ static int (*aclnnAdd)(void *, uint64_t, void *, void *);
 #define PPU_D2D 3
 static int (*hggcMalloc)(void **, size_t);
 static int (*hggcFree)(void *);
+static int (*hggcSetDevice)(int);
 static int (*hggcMemcpy)(void *, const void *, size_t, int);
 static int (*hggcMemcpyAsync)(void *, const void *, size_t, int, void *);
 static int (*hggcDeviceSynchronize)(void);
+static int (*hggcStreamCreate)(void **);
+static int (*hggcStreamDestroy)(void *);
 static int (*hggcStreamSynchronize)(void *);
+static int (*hggcStreamBeginCapture)(void *, int);
+static int (*hggcStreamEndCapture)(void *, void **);
+static int (*hggcGraphInstantiate)(void **, void *, unsigned long long);
+static int (*hggcGraphInstantiateWithParams)(void **, void *, void *);
+static int (*hggcGraphLaunch)(void *, void *);
+static int (*hggcGraphExecDestroy)(void *);
+static int (*hggcGraphDestroy)(void *);
 static int (*hggc_host_alloc)(void **, size_t);
+static int (*hggc_host_alloc_flags)(void **, size_t, unsigned);
 static int (*hggc_host_free)(void *);
 
 static void *g_t_self, *g_t_other, *g_t_out, *g_alpha;
+static void *g_launch_executor;
+static uint64_t g_launch_ws;
+static void *g_op_executor;
+static uint64_t g_op_ws;
 static void *g_workspace;
 static uint64_t g_ws_cap;
 static int g_ascend_launch_memcpy = 0; /* aclnnAdd unavailable/failed -> D2D memcpy fallback */
@@ -238,6 +268,15 @@ const char *device_operator_method(void) { return g_op_method; }
 const char *device_last_error(void) { return g_last_err; }
 
 void device_set_allow_copy_fallback(int on) { g_allow_copy_fallback = on ? 1 : 0; }
+
+/* XPU is temporarily out of scope. The implementation stays in-tree; set
+ * HOST_CPU_BENCH_ENABLE_XPU=1 to probe/select it again. */
+static int xpu_enabled(void) {
+    const char *v = getenv("HOST_CPU_BENCH_ENABLE_XPU");
+    if (!v || !v[0])
+        return 0;
+    return !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F');
+}
 
 static void set_last_err(const char *msg) {
     snprintf(g_last_err, sizeof(g_last_err), "%s", msg ? msg : "");
@@ -968,6 +1007,12 @@ static int cuda_bind_syms(void) {
     cudaStreamCreate = (void *)sym(g_lib_rt, "cudaStreamCreate");
     cudaStreamDestroy = (void *)sym(g_lib_rt, "cudaStreamDestroy");
     cudaStreamSynchronize = (void *)sym(g_lib_rt, "cudaStreamSynchronize");
+    cudaStreamBeginCapture = (void *)sym(g_lib_rt, "cudaStreamBeginCapture");
+    cudaStreamEndCapture = (void *)sym(g_lib_rt, "cudaStreamEndCapture");
+    cudaGraphInstantiateWithFlags = (void *)sym(g_lib_rt, "cudaGraphInstantiateWithFlags");
+    cudaGraphLaunch = (void *)sym(g_lib_rt, "cudaGraphLaunch");
+    cudaGraphExecDestroy = (void *)sym(g_lib_rt, "cudaGraphExecDestroy");
+    cudaGraphDestroy = (void *)sym(g_lib_rt, "cudaGraphDestroy");
     cudaMemcpyAsync = (void *)sym(g_lib_rt, "cudaMemcpyAsync");
     if (g_lib_drv) {
         cuInit = (void *)sym(g_lib_drv, "cuInit");
@@ -1415,6 +1460,20 @@ static int ascend_bind_syms(void) {
         aclnnAddGetWorkspaceSize = (void *)sym(g_lib_acl, "aclnnAddGetWorkspaceSize");
     if (!aclnnAdd)
         aclnnAdd = (void *)sym(g_lib_acl, "aclnnAdd");
+    /* One-shot executors are released after aclnnAdd; opt into reuse. The
+     * symbol lives in libnnopbase.so on CANN 8.2. */
+    if (g_lib_nnop) {
+        aclSetAclOpExecutorRepeatable = (void *)sym(g_lib_nnop, "aclSetAclOpExecutorRepeatable");
+        aclDestroyAclOpExecutor = (void *)sym(g_lib_nnop, "aclDestroyAclOpExecutor");
+    }
+    if (!aclSetAclOpExecutorRepeatable && g_lib_opapi)
+        aclSetAclOpExecutorRepeatable = (void *)sym(g_lib_opapi, "aclSetAclOpExecutorRepeatable");
+    if (!aclSetAclOpExecutorRepeatable && g_lib_acl)
+        aclSetAclOpExecutorRepeatable = (void *)sym(g_lib_acl, "aclSetAclOpExecutorRepeatable");
+    aclmdlRICaptureBegin = (void *)sym(g_lib_acl, "aclmdlRICaptureBegin");
+    aclmdlRICaptureEnd = (void *)sym(g_lib_acl, "aclmdlRICaptureEnd");
+    aclmdlRIExecuteAsync = (void *)sym(g_lib_acl, "aclmdlRIExecuteAsync");
+    aclmdlRIDestroy = (void *)sym(g_lib_acl, "aclmdlRIDestroy");
     return 0;
 }
 
@@ -1437,16 +1496,27 @@ static int ppu_bind_syms(void) {
     hggcMemcpyAsync = (void *)sym(g_lib_ppu, "hggcMemcpyAsync");
     hggcMalloc = (void *)sym(g_lib_ppu, "hggcMalloc");
     hggcFree = (void *)sym(g_lib_ppu, "hggcFree");
+    hggcSetDevice = (void *)sym(g_lib_ppu, "hggcSetDevice");
+    if (!hggcSetDevice)
+        return -1;
     hggcDeviceSynchronize = (void *)sym(g_lib_ppu, "hggcDeviceSynchronize");
+    hggcStreamCreate = (void *)sym(g_lib_ppu, "hggcStreamCreate");
+    hggcStreamDestroy = (void *)sym(g_lib_ppu, "hggcStreamDestroy");
     hggcStreamSynchronize = (void *)sym(g_lib_ppu, "hggcStreamSynchronize");
-    /* Pinned host memory: same idea as cudaMallocHost / aclrtMallocHost.
-     * Try the CUDA-like names first; if none exist the copy scenes record
-     * host_mem=pageable instead of pretending it is pinned. */
+    hggcStreamBeginCapture = (void *)sym(g_lib_ppu, "hggcStreamBeginCapture");
+    hggcStreamEndCapture = (void *)sym(g_lib_ppu, "hggcStreamEndCapture");
+    hggcGraphInstantiate = (void *)sym(g_lib_ppu, "hggcGraphInstantiate");
+    hggcGraphInstantiateWithParams = (void *)sym(g_lib_ppu, "hggcGraphInstantiateWithParams");
+    hggcGraphLaunch = (void *)sym(g_lib_ppu, "hggcGraphLaunch");
+    hggcGraphExecDestroy = (void *)sym(g_lib_ppu, "hggcGraphExecDestroy");
+    hggcGraphDestroy = (void *)sym(g_lib_ppu, "hggcGraphDestroy");
+    /* Pinned host memory: hggcMallocHost(void**,size_t) is confirmed by the
+     * PPU SDK. hggcHostAlloc has a third `flags` argument, so it must not be
+     * bound as a 2-arg function. */
     hggc_host_alloc = (void *)sym(g_lib_ppu, "hggcMallocHost");
     if (!hggc_host_alloc)
-        hggc_host_alloc = (void *)sym(g_lib_ppu, "hggcHostAlloc");
-    if (!hggc_host_alloc)
         hggc_host_alloc = (void *)sym(g_lib_ppu, "hggcHostMalloc");
+    hggc_host_alloc_flags = (void *)sym(g_lib_ppu, "hggcHostAlloc");
     hggc_host_free = (void *)sym(g_lib_ppu, "hggcFreeHost");
     if (!hggc_host_free)
         hggc_host_free = (void *)sym(g_lib_ppu, "hggcHostFree");
@@ -1652,6 +1722,13 @@ static int ascend_prepare_launch(void) {
         g_ascend_launch_memcpy = 1;
         return 0;
     }
+    if (!aclSetAclOpExecutorRepeatable ||
+        aclSetAclOpExecutorRepeatable(executor) != 0) {
+        fprintf(stderr, "[warn] aclSetAclOpExecutorRepeatable unavailable; "
+                        "cannot reuse executor for launch\n");
+        g_ascend_launch_memcpy = 1;
+        return 0;
+    }
     if (ws > 0 && ws > g_ws_cap) {
         if (g_workspace)
             device_free(g_workspace);
@@ -1660,10 +1737,15 @@ static int ascend_prepare_launch(void) {
             return -1;
         g_ws_cap = ws;
     }
-    rc = aclnnAdd(g_workspace, ws, executor, g_stream);
+    /* Cache the executor + workspace size: the timed loop then calls only the
+     * execute phase, matching CUDA/PPU's one-host-call dispatch. */
+    g_launch_ws = ws;
+    g_launch_executor = executor;
+    rc = aclnnAdd(g_workspace, g_launch_ws, g_launch_executor, g_stream);
     if (rc != ACL_SUCCESS) {
         fprintf(stderr, "[warn] aclnnAdd rc=%d; D2D copy fallback needs --allow-copy-fallback\n", rc);
         g_ascend_launch_memcpy = 1;
+        g_launch_executor = NULL;
         return 0;
     }
     return 0;
@@ -1727,10 +1809,17 @@ int device_host_alloc(void **p, size_t n, int *pinned) {
             *pinned = 1;
         return 0;
     }
-    if (g_kind == DEV_PPU && hggc_host_alloc && hggc_host_alloc(p, n) == 0) {
-        if (pinned)
-            *pinned = 1;
-        return 0;
+    if (g_kind == DEV_PPU) {
+        if (hggc_host_alloc && hggc_host_alloc(p, n) == 0) {
+            if (pinned)
+                *pinned = 1;
+            return 0;
+        }
+        if (hggc_host_alloc_flags && hggc_host_alloc_flags(p, n, 0) == 0) {
+            if (pinned)
+                *pinned = 1;
+            return 0;
+        }
     }
     *p = malloc(n);
     return *p ? 0 : -1;
@@ -1902,28 +1991,21 @@ int device_launch_once(void) {
                        ? 0
                        : -1;
         }
-        uint64_t ws = 0;
-        void *executor = NULL;
-        int rc = aclnnAddGetWorkspaceSize(g_t_self, g_t_other, g_alpha, g_t_out, &ws, &executor);
-        if (rc != ACL_SUCCESS)
+        if (!g_launch_executor)
             return -1;
-        if (ws > g_ws_cap) {
-            if (g_workspace)
-                device_free(g_workspace);
-            g_workspace = NULL;
-            g_ws_cap = 0;
-            if (ws > 0 && device_malloc(&g_workspace, (size_t)ws) != 0)
-                return -1;
-            g_ws_cap = ws;
+        int rc = aclnnAdd(g_workspace, g_launch_ws, g_launch_executor, g_stream);
+        if (rc != ACL_SUCCESS) {
+            fprintf(stderr, "[warn] aclnnAdd (cached executor) rc=%d\n", rc);
+            return -1;
         }
-        return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
+        return 0;
     }
     if (g_kind == DEV_XPU)
         return xpu_do_copy_async(g_launch_c, g_launch_a, (size_t)LAUNCH_N * sizeof(float), g_xpu_d2d);
     if (g_kind == DEV_PPU) {
         size_t n = (size_t)LAUNCH_N * sizeof(float);
         if (hggcMemcpyAsync) {
-            if (hggcMemcpyAsync(g_launch_c, g_launch_a, n, PPU_D2D, NULL) != 0)
+            if (hggcMemcpyAsync(g_launch_c, g_launch_a, n, PPU_D2D, g_stream) != 0)
                 return -1;
             g_ppu_async_pending = 1;
             return 0;
@@ -2000,7 +2082,7 @@ int device_prepare_launch(void) {
         }
     } else if (g_kind == DEV_XPU || g_kind == DEV_PPU) {
         if (!g_allow_copy_fallback) {
-            set_last_err("no Add kernel wired for XPU/PPU; set "
+            set_last_err("no Add kernel wired for this backend; set "
                          "HOST_CPU_BENCH_ADD_LIB=<provider.so> or pass "
                          "--allow-copy-fallback (method=copy)");
             return -1;
@@ -2067,6 +2149,13 @@ static int ascend_prepare_operator(size_t nelem) {
         g_ascend_op_memcpy = 1;
         return 0;
     }
+    if (!aclSetAclOpExecutorRepeatable ||
+        aclSetAclOpExecutorRepeatable(executor) != 0) {
+        fprintf(stderr, "[warn] aclSetAclOpExecutorRepeatable unavailable; "
+                        "cannot reuse executor for operator\n");
+        g_ascend_op_memcpy = 1;
+        return 0;
+    }
     if (ws > g_ws_cap) {
         if (g_workspace)
             device_free(g_workspace);
@@ -2076,10 +2165,14 @@ static int ascend_prepare_operator(size_t nelem) {
             return -1;
         g_ws_cap = ws;
     }
-    rc = aclnnAdd(g_workspace, ws, executor, g_stream);
+    /* Cache for the timed loop; see ascend_prepare_launch. */
+    g_op_ws = ws;
+    g_op_executor = executor;
+    rc = aclnnAdd(g_workspace, g_op_ws, g_op_executor, g_stream);
     if (rc != ACL_SUCCESS) {
         fprintf(stderr, "[warn] aclnnAdd rc=%d; D2D copy fallback needs --allow-copy-fallback\n", rc);
         g_ascend_op_memcpy = 1;
+        g_op_executor = NULL;
         return 0;
     }
     return 0;
@@ -2141,7 +2234,7 @@ int device_prepare_operator(size_t nelem) {
         }
     } else if (g_kind == DEV_XPU || g_kind == DEV_PPU) {
         if (!g_allow_copy_fallback) {
-            set_last_err("no Add kernel wired for XPU/PPU; set "
+            set_last_err("no Add kernel wired for this backend; set "
                          "HOST_CPU_BENCH_ADD_LIB=<provider.so> or pass "
                          "--allow-copy-fallback (method=copy)");
             return -1;
@@ -2190,29 +2283,21 @@ int device_operator_once(void) {
             size_t n = g_op_nelem * sizeof(float);
             return aclrtMemcpyAsync(g_op_c, n, g_op_a, n, ACL_D2D, g_stream) == ACL_SUCCESS ? 0 : -1;
         }
-        uint64_t ws = 0;
-        void *executor = NULL;
-        int rc = aclnnAddGetWorkspaceSize(g_op_t_self, g_op_t_other, g_alpha, g_op_t_out,
-                                          &ws, &executor);
-        if (rc != ACL_SUCCESS)
+        if (!g_op_executor)
             return -1;
-        if (ws > g_ws_cap) {
-            if (g_workspace)
-                device_free(g_workspace);
-            g_workspace = NULL;
-            g_ws_cap = 0;
-            if (ws > 0 && device_malloc(&g_workspace, (size_t)ws) != 0)
-                return -1;
-            g_ws_cap = ws;
+        int rc = aclnnAdd(g_workspace, g_op_ws, g_op_executor, g_stream);
+        if (rc != ACL_SUCCESS) {
+            fprintf(stderr, "[warn] aclnnAdd (cached executor) rc=%d\n", rc);
+            return -1;
         }
-        return aclnnAdd(g_workspace, ws, executor, g_stream) == ACL_SUCCESS ? 0 : -1;
+        return 0;
     }
     if (g_kind == DEV_XPU)
         return xpu_do_copy_async(g_op_c, g_op_a, g_op_nelem * sizeof(float), g_xpu_d2d);
     if (g_kind == DEV_PPU) {
         size_t n = g_op_nelem * sizeof(float);
         if (hggcMemcpyAsync) {
-            if (hggcMemcpyAsync(g_op_c, g_op_a, n, PPU_D2D, NULL) != 0)
+            if (hggcMemcpyAsync(g_op_c, g_op_a, n, PPU_D2D, g_stream) != 0)
                 return -1;
             g_ppu_async_pending = 1;
             return 0;
@@ -2301,7 +2386,7 @@ int device_dispatch_once(void) {
     if (g_kind == DEV_XPU)
         return xpu_do_copy_async(g_disp_dst, g_disp_src, n, g_xpu_d2d);
     if (g_kind == DEV_PPU) {
-        if (hggcMemcpyAsync(g_disp_dst, g_disp_src, n, PPU_D2D, NULL) != 0)
+        if (hggcMemcpyAsync(g_disp_dst, g_disp_src, n, PPU_D2D, g_stream) != 0)
             return -1;
         g_ppu_async_pending = 1;
         return 0;
@@ -2347,6 +2432,17 @@ static int open_runtime(int kind, int id, char *err, size_t errn) {
             snprintf(err, errn, "dlopen libhggcrt.so failed");
             return -1;
         }
+        /* Must happen before any hggcMalloc/hggcMemcpy: the probe may have
+         * selected a card other than the runtime's default device 0. */
+        if (!hggcSetDevice || hggcSetDevice(id) != 0) {
+            snprintf(err, errn, "hggcSetDevice(%d) failed", id);
+            return -1;
+        }
+        /* Match CUDA/Ascend: issue async copies/launches on one non-default
+         * stream and sync that stream, instead of the legacy default stream. */
+        g_stream = NULL;
+        if (hggcStreamCreate && hggcStreamCreate(&g_stream) != 0)
+            g_stream = NULL;
         return 0;
     }
     snprintf(err, errn, "unknown device kind");
@@ -2373,17 +2469,28 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
         err[0] = 0;
 
     int want_cuda = 0, want_asc = 0, want_xpu = 0, want_ppu = 0;
+    int xpu_ok = xpu_enabled();
+    int show_xpu_state =
+        !backend || !backend[0] || !strcmp(backend, "cpu") || !strcmp(backend, "auto") ||
+        !strcmp(backend, "cuda") || !strcmp(backend, "gpu");
     if (!backend || !backend[0] || !strcmp(backend, "cpu") || !strcmp(backend, "auto")) {
         want_cuda = 1;
         want_asc = 1;
-        want_xpu = 1;
+        want_xpu = xpu_ok;
         want_ppu = 1;
     } else if (!strcmp(backend, "cuda") || !strcmp(backend, "gpu")) {
         want_cuda = 1;
+        want_xpu = xpu_ok;
+    } else if (!strcmp(backend, "xpu")) {
+        if (!xpu_ok) {
+            snprintf(err, errn,
+                     "XPU support is temporarily disabled; set "
+                     "HOST_CPU_BENCH_ENABLE_XPU=1 to re-enable");
+            set_check(err);
+            return -1;
+        }
         want_xpu = 1;
-    } else if (!strcmp(backend, "xpu"))
-        want_xpu = 1;
-    else if (!strcmp(backend, "ascend") || !strcmp(backend, "npu"))
+    } else if (!strcmp(backend, "ascend") || !strcmp(backend, "npu"))
         want_asc = 1;
     else if (!strcmp(backend, "ppu"))
         want_ppu = 1;
@@ -2400,6 +2507,8 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
         nc += cuda_probe(cands + nc, 32 - nc, device_id, logc, sizeof(logc));
     if (want_xpu)
         nc += xpu_probe(cands + nc, 32 - nc, device_id, logx, sizeof(logx));
+    else if (show_xpu_state && !xpu_ok)
+        snprintf(logx, sizeof(logx), "xpu: disabled (HOST_CPU_BENCH_ENABLE_XPU=1 to enable)");
     if (want_asc)
         nc += ascend_probe(cands + nc, 32 - nc, device_id, loga, sizeof(loga));
     if (want_ppu)
@@ -2478,6 +2587,154 @@ int device_acquire(const char *backend, int device_id, char *err, size_t errn) {
     return 0;
 }
 
+int device_prepare_graph(void) {
+    if (g_graph_ready)
+        return 0;
+    g_graph = NULL;
+    g_graph_exec = NULL;
+    if (g_kind == DEV_CUDA) {
+        if (!cudaStreamBeginCapture || !cudaStreamEndCapture ||
+            !cudaGraphInstantiateWithFlags || !cudaGraphLaunch) {
+            set_last_err("CUDA graph API unavailable");
+            return -1;
+        }
+        if (device_prepare_launch() != 0)
+            return -1;
+        if (!g_cufn || !cuLaunchKernel ||
+            (device_launch_method() && strcmp(device_launch_method(), "add") != 0)) {
+            set_last_err("CUDA real Add kernel unavailable for graph");
+            return -1;
+        }
+        if (cudaStreamBeginCapture(g_stream, 0) != 0) {
+            set_last_err("cudaStreamBeginCapture failed");
+            return -1;
+        }
+        void *pa = g_launch_a, *pb = g_launch_b, *pc = g_launch_c;
+        unsigned n = HOST_BENCH_LAUNCH_N;
+        for (int k = 0; k < HOST_BENCH_GRAPH_NODES; k++) {
+            void *args[] = {&pa, &pb, &pc, &n};
+            if (cuLaunchKernel(g_cufn, 1, 1, 1, HOST_BENCH_LAUNCH_N, 1, 1, 0,
+                               g_stream, args, NULL) != CUDA_SUCCESS) {
+                cudaStreamEndCapture(g_stream, &g_graph);
+                set_last_err("cuLaunchKernel during graph capture failed");
+                return -1;
+            }
+        }
+        if (cudaStreamEndCapture(g_stream, &g_graph) != 0) {
+            set_last_err("cudaStreamEndCapture failed");
+            return -1;
+        }
+        if (cudaGraphInstantiateWithFlags(&g_graph_exec, g_graph, 0) != 0) {
+            set_last_err("cudaGraphInstantiateWithFlags failed");
+            return -1;
+        }
+    } else if (g_kind == DEV_ASCEND) {
+        if (!aclmdlRICaptureBegin || !aclmdlRICaptureEnd || !aclmdlRIExecuteAsync) {
+            set_last_err("ACL graph capture API unavailable");
+            return -1;
+        }
+        if (device_prepare_launch() != 0)
+            return -1;
+        if (g_ascend_launch_memcpy || !g_launch_executor) {
+            set_last_err("aclnnAdd real Add unavailable; graph needs method=add");
+            return -1;
+        }
+        if (aclmdlRICaptureBegin(g_stream, 0) != 0) {
+            set_last_err("aclmdlRICaptureBegin failed");
+            return -1;
+        }
+        for (int k = 0; k < HOST_BENCH_GRAPH_NODES; k++) {
+            if (aclnnAdd(g_workspace, g_launch_ws, g_launch_executor, g_stream) != 0) {
+                aclmdlRICaptureEnd(g_stream, &g_graph);
+                set_last_err("aclnnAdd during graph capture failed");
+                return -1;
+            }
+        }
+        if (aclmdlRICaptureEnd(g_stream, &g_graph) != 0) {
+            set_last_err("aclmdlRICaptureEnd failed");
+            return -1;
+        }
+    } else if (g_kind == DEV_PPU) {
+        if (!hggcStreamBeginCapture || !hggcStreamEndCapture ||
+            !hggcGraphLaunch || (!hggcGraphInstantiate && !hggcGraphInstantiateWithParams)) {
+            set_last_err("PPU graph API unavailable");
+            return -1;
+        }
+        if (device_prepare_launch() != 0)
+            return -1;
+        if (!g_add_ready || !hb_add_enqueue) {
+            set_last_err("PPU graph needs HOST_CPU_BENCH_ADD_LIB provider");
+            return -1;
+        }
+        if (hggcStreamBeginCapture(g_stream, 0) != 0) {
+            set_last_err("hggcStreamBeginCapture failed");
+            return -1;
+        }
+        for (int k = 0; k < HOST_BENCH_GRAPH_NODES; k++) {
+            if (hb_add_enqueue(g_launch_a, g_launch_b, g_launch_c,
+                               HOST_BENCH_LAUNCH_N) != 0) {
+                hggcStreamEndCapture(g_stream, &g_graph);
+                set_last_err("Add enqueue during graph capture failed");
+                return -1;
+            }
+        }
+        if (hggcStreamEndCapture(g_stream, &g_graph) != 0) {
+            set_last_err("hggcStreamEndCapture failed");
+            return -1;
+        }
+        if (hggcGraphInstantiateWithParams) {
+            /* PPU 5.x exposes the params variant; a zeroed block means
+             * defaults (flags=0, no error node/log). */
+            unsigned char params[256];
+            memset(params, 0, sizeof(params));
+            if (hggcGraphInstantiateWithParams(&g_graph_exec, g_graph, params) != 0) {
+                set_last_err("hggcGraphInstantiateWithParams failed");
+                return -1;
+            }
+        } else if (hggcGraphInstantiate) {
+            if (hggcGraphInstantiate(&g_graph_exec, g_graph, 0) != 0) {
+                set_last_err("hggcGraphInstantiate failed");
+                return -1;
+            }
+        } else {
+            set_last_err("PPU graph instantiate API unavailable");
+            return -1;
+        }
+    } else {
+        set_last_err("graph not supported on this backend");
+        return -1;
+    }
+    g_graph_ready = 1;
+    return 0;
+}
+
+int device_graph_launch(void) {
+    if (!g_graph_ready)
+        return -1;
+    if (g_kind == DEV_CUDA) {
+        if (!cudaGraphLaunch || cudaGraphLaunch(g_graph_exec, g_stream) != 0) {
+            set_last_err("cudaGraphLaunch failed");
+            return -1;
+        }
+        return 0;
+    }
+    if (g_kind == DEV_ASCEND) {
+        if (!aclmdlRIExecuteAsync || aclmdlRIExecuteAsync(g_graph, g_stream) != 0) {
+            set_last_err("aclmdlRIExecuteAsync failed");
+            return -1;
+        }
+        return 0;
+    }
+    if (g_kind == DEV_PPU) {
+        if (!hggcGraphLaunch || hggcGraphLaunch(g_graph_exec, g_stream) != 0) {
+            set_last_err("hggcGraphLaunch failed");
+            return -1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
 void device_release(void) {
     if (!g_ready)
         return;
@@ -2532,7 +2789,30 @@ void device_release(void) {
     g_add_ready = 0;
     g_add_failed = 0;
     g_add_checked = 0;
+    if (g_kind == DEV_CUDA) {
+        if (g_graph_exec && cudaGraphExecDestroy)
+            cudaGraphExecDestroy(g_graph_exec);
+        if (g_graph && cudaGraphDestroy)
+            cudaGraphDestroy(g_graph);
+    } else if (g_kind == DEV_PPU) {
+        if (g_graph_exec && hggcGraphExecDestroy)
+            hggcGraphExecDestroy(g_graph_exec);
+        if (g_graph && hggcGraphDestroy)
+            hggcGraphDestroy(g_graph);
+    } else if (g_kind == DEV_ASCEND) {
+        if (g_graph && aclmdlRIDestroy)
+            aclmdlRIDestroy(g_graph);
+    }
+    g_graph = NULL;
+    g_graph_exec = NULL;
+    g_graph_ready = 0;
     if (g_kind == DEV_ASCEND) {
+        if (g_launch_executor && aclDestroyAclOpExecutor)
+            aclDestroyAclOpExecutor(g_launch_executor);
+        if (g_op_executor && aclDestroyAclOpExecutor)
+            aclDestroyAclOpExecutor(g_op_executor);
+        g_launch_executor = NULL;
+        g_op_executor = NULL;
         if (g_stream && aclrtDestroyStream)
             aclrtDestroyStream(g_stream);
         if (aclrtResetDevice)
@@ -2550,6 +2830,9 @@ void device_release(void) {
         } else if (g_stream && xpu_stream_destroy) {
             xpu_stream_destroy(g_stream);
         }
+    } else if (g_kind == DEV_PPU) {
+        if (g_stream && hggcStreamDestroy)
+            hggcStreamDestroy(g_stream);
     }
     g_stream = NULL;
     g_cufn = NULL;
@@ -2557,6 +2840,10 @@ void device_release(void) {
     g_cuctx = NULL;
     g_launch_method = NULL;
     g_op_method = NULL;
+    g_launch_executor = NULL;
+    g_launch_ws = 0;
+    g_op_executor = NULL;
+    g_op_ws = 0;
     g_ppu_async_pending = 0;
     g_add_pending = 0;
     g_last_err[0] = 0;

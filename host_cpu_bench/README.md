@@ -12,14 +12,17 @@
 | 3 | `h2d` / `d2h` | `copy` | 真实 Host↔设备拷贝 |
 | 4 | `preprocess` | `cpu` | layout + 类型转换 |
 | 4 | `launch` | `launch` | 极小 Add 的下发开销（必须是真 Add，见 §2.6） |
+| 4 | `graph` | `launch` | **图模式下发**：64 个 Add 节点 capture 一次，计时只做 graph launch + sync（§2.8b） |
 | 4 | `operator` | `operator` | **完整算子**：H2D 输入 → 设备 Add → D2H。不是把其它场景串行拼一遍 |
-| 4 | `dispatch` | `launch` | **四后端同原语的下发地板**：64 次异步 D2D 拷贝 + 1 次 sync，可直接横比 |
+| 4 | `dispatch` | `launch` | **三后端同原语的下发地板**：64 次异步 D2D 拷贝 + 1 次 sync，可直接横比 |
 | 5 | `tokenize` | `cpu` | 稳态分词（单核），serving / Agent 的 prompt encode |
 | 5 | `agent` | `mt` | **多核 serving 微观模型**：encode + 内存受限 decode + 共享权重，看吞吐随核数扩展 |
 
-插卡场景走真实 `cudaMemcpy` / `aclrtMemcpy` / `xpu_memcpy`（或 Level Zero）和 Add。  
+插卡场景走真实 `cudaMemcpy` / `aclrtMemcpy` / `hggcMemcpy` 和 Add（XPU 暂时停用）。  
 **没有空闲卡就退出码 4**，不用 CPU `memcpy` 冒充。空闲 = 计算占用 <5%、无 compute 进程、已用显存 < 容量 10%。  
-GPU：有 `nvidia-smi` 用 NVIDIA，否则 `xpu-smi`。NPU：`npu-smi`。PPU：`ppu-smi`。
+GPU：`nvidia-smi`。NPU：`npu-smi`。PPU：`ppu-smi`。
+
+> **XPU 暂时停用**：默认不探测 `xpu-smi`，`--backend xpu` 会直接报错；代码保留，设 `HOST_CPU_BENCH_ENABLE_XPU=1` 可恢复。当前的跨后端对比按 **CUDA / Ascend / PPU** 执行，`auto` / `gpu` 不再包含 XPU。
 
 入口只有 `./run.sh`。
 
@@ -79,7 +82,7 @@ GPU：有 `nvidia-smi` 用 NVIDIA，否则 `xpu-smi`。NPU：`npu-smi`。PPU：`
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
 | `--n --c --h --w` | `8 64 128 128` | 工作量。预处理是 NHWC 形状；其它场景有各自解释，见下表。对比时必须一致 |
-| `--backend` | `cpu` | CPU 场景忽略设备。插卡场景把 `cpu`/`auto` 当成自动选 CUDA、Ascend、XPU、PPU；也可显式 `cuda` / `gpu` / `ascend` / `npu` / `xpu` / `ppu`。`cuda`/`gpu` 会同时看 `nvidia-smi` 和 `xpu-smi` |
+| `--backend` | `cpu` | CPU 场景忽略设备。插卡场景把 `cpu`/`auto` 当成自动选 CUDA、Ascend、PPU；也可显式 `cuda` / `gpu` / `ascend` / `npu` / `ppu`。**XPU 暂时停用**：`auto`/`gpu` 不再探测 `xpu-smi`，`--backend xpu` 直接报错；设 `HOST_CPU_BENCH_ENABLE_XPU=1` 可恢复（恢复后 `cuda`/`gpu` 会同时看 `nvidia-smi` 和 `xpu-smi`） |
 | `--device N` | `-1` | 只用这一张卡，但仍必须空闲。默认挑第一张空闲卡 |
 | `--out FILE` | 无 | 落盘 JSON，给 `report` / `compare` 用 |
 | `--label NAME` | 主机名 | JSON 里的显示名，例如 `w24` / `xeon` |
@@ -144,9 +147,9 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 ### 2.3 `h2d`（step=3，kind=copy）
 
-**测什么：** Host→Device 真实拷贝。CUDA 走 `cudaMemcpy`，昇腾走 `aclrtMemcpy`，XPU 走 `xpu_memcpy` 或 Level Zero `zeCommandListAppendMemoryCopy`，PPU 走 `hggcMemcpy`。优先 pinned host 内存；申请不到再退回普通 `malloc`（接近 pin 池不够时的路径），JSON 用 `host_mem` 标出实际用的是 pinned 还是 pageable。PPU 的 pinned 取决于 SDK 是否导出 `hggcMallocHost`/`hggcHostAlloc`（§6）。
+**测什么：** Host→Device 真实拷贝。CUDA 走 `cudaMemcpy`，昇腾走 `aclrtMemcpy`，PPU 走 `hggcMemcpy`（XPU 暂停）。优先 pinned host 内存；申请不到再退回普通 `malloc`（接近 pin 池不够时的路径），JSON 用 `host_mem` 标出实际用的是 pinned 还是 pageable。PPU 已确认 `hggcMallocHost`/`hggcFreeHost`，可以 pinned。
 
-**怎么测：** 默认一块 `n×c×h×w` fp32（约 33.5 MB）拷 `--iters` 次，每次同步。`nvidia-smi` / `xpu-smi` / `npu-smi` / `ppu-smi` 找不到空闲卡则 **退出 4，不拷**。
+**怎么测：** 默认一块 `n×c×h×w` fp32（约 33.5 MB）拷 `--iters` 次，每次同步。`nvidia-smi` / `npu-smi` / `ppu-smi` 找不到空闲卡则 **退出 4，不拷**。
 
 **报什么：** `rate_mbs`（PCIe/DMA 吞吐）、`units_s`（copies/s）、`host_mem`（pinned/pageable，跨机必须一致）。`cpu_util` 往往会低于 1，这是在等拷贝引擎，不要当 CPU 算力。
 
@@ -176,17 +179,19 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 ### 2.6 `launch`（step=4，kind=launch）
 
-**测什么：** 同一颗「极小 Add」的下发时延（8 个 float），**必须是真 Add**。CUDA：内嵌 PTX 逐元素 `a+b`；昇腾：`aclnnAddGetWorkspaceSize` + `aclnnAdd`；XPU/PPU：默认没有 in-tree Add kernel，需要外挂 provider（`HOST_CPU_BENCH_ADD_LIB`）或显式 `--allow-copy-fallback`（`method=copy`，不可与 `add` 互比）。见 §2.12。
+**测什么：** 同一颗「极小 Add」的下发时延（8 个 float），**必须是真 Add**。CUDA：内嵌 PTX 逐元素 `a+b`，1 次 `cuLaunchKernel`；昇腾：prepare 里调用一次 `aclnnAddGetWorkspaceSize` 并缓存 executor/workspace，同时 `aclSetAclOpExecutorRepeatable` 允许复用，计时内只调 `aclnnAdd`（1 次 host 调用）；PPU：默认没有 in-tree Add kernel，需要外挂 provider（`HOST_CPU_BENCH_ADD_LIB`）或显式 `--allow-copy-fallback`（`method=copy`，不可与 `add` 互比）。XPU 暂停。见 §2.12。
 
-**怎么测：** 每个 `--iters` 内下发 64 次再 sync。默认 20×64=1280 次。看 **每次 launch 的墙钟**（`1e6/units_s` 微秒），不要和 GEMM 算力、也不要和 `rate_mbs` 总分混。下发和 sync 走同一个 stream；PPU 若只有同步 memcpy，不会被当成异步下发计时（宁可不跑，也不报错的数）。
+**怎么测：** 每个 `--iters` 内下发 64 次再 sync。默认 20×64=1280 次。看 **每次 launch 的墙钟**（`1e6/units_s` 微秒），不要和 GEMM 算力、也不要和 `rate_mbs` 总分混。下发和 sync 走同一个 stream；三个后端计时内都只做 1 次 host 下发。
 
 **报什么：** `method`（`add`/`copy`，跨机必看）、`units_s`（launches/s）、每次 `us`。`bytes_in` 按实际读写的数组数计（add 3 路、copy 2 路），只作量纲参考。
 
 **为什么容易 HostBound：** eager 下每个算子都是 Host 调 runtime。卡上已有推理时，测到的是排队而不是下发，所以无空闲卡直接拒绝。首次图编译是另一件事，已被放到 warmup。
 
+**CANN 报 561103/561108 时：** 这是 opp/kernel 包布局问题（缺 `kernel/config/ascend910b/add.json`、`static_kernel/.../binary_info_config.json`），不是 aclnn 调用写错。先确认 `ASCEND_OPP_PATH` 指向完整的 `opp`，且 `opp_kernel` 与它同级；CANN 8.2.RC1/910B3 已实测 `aclSetAclOpExecutorRepeatable` + 缓存 executor 可用。
+
 ### 2.7 `operator`（step=4，kind=operator）
 
-**测什么：** 完整执行一颗 Add：两块输入 H2D → 设备侧逐元素 Add → 结果 D2H。测的是「一次算子」的 Host+设备往返，**不是**把 dataloader/preprocess/H2D/launch 串行拼接。CUDA 为 PTX Add；昇腾为 `aclnnAdd`；XPU/PPU 同 `launch`：默认跳过，除非挂 provider 或显式 `--allow-copy-fallback`（`method=copy`）。
+**测什么：** 完整执行一颗 Add：两块输入 H2D → 设备侧逐元素 Add → 结果 D2H。测的是「一次算子」的 Host+设备往返，**不是**把 dataloader/preprocess/H2D/launch 串行拼接。CUDA 为 PTX Add；昇腾为 `aclnnAdd`；PPU 同 `launch`：默认跳过，除非挂 provider 或显式 `--allow-copy-fallback`（`method=copy`）。XPU 暂停。
 
 **怎么测：** 形状与 `h2d` 相同（默认约 33.5 MB × 2 输入）。每轮 roundtrip 一次并 sync。无空闲卡退出 4。
 
@@ -196,13 +201,37 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 ### 2.8 `dispatch`（step=4，kind=launch）
 
-**测什么：** 四后端**完全同一原语**的下发地板：8 个 float 的异步 D2D 拷贝下发 64 次 + 1 次 sync。它不测 Add 算子，只回答「Host 每下发一次要多久」；因为 CUDA/Ascend/XPU/PPU 走的是同一种「async copy + sync」结构，这个数可以跨后端直接比。
+**测什么：** CUDA/Ascend/PPU **完全同一原语**的下发地板：8 个 float 的异步 D2D 拷贝下发 64 次 + 1 次 sync。它不测 Add 算子，只回答「Host 每下发一次要多久」；因为三个后端走的是同一种「async copy + sync」结构，这个数可以跨后端直接比。XPU 暂停。
 
-**怎么测：** 每个 `--iters` 内 64 次异步 D2D 拷贝，再 `device_sync()`；默认 20×64=1280 次。用各后端原生异步拷贝：CUDA `cudaMemcpyAsync`、昇腾 `aclrtMemcpyAsync`、XPU `xpu_memcpy`/Level Zero append、PPU `hggcMemcpyAsync`。**CUDA/昇腾/PPU 没有异步拷贝符号就 skip**（不会用同步 memcpy 冒充）；XPU 昆仑芯沿用现有 `xpu_memcpy` + `xpu_wait` 口径，如果该 API 实际是同步的，需要按 §6 确认后再下结论。
+**怎么测：** 每个 `--iters` 内 64 次异步 D2D 拷贝，再 `device_sync()`；默认 20×64=1280 次。用各后端原生异步拷贝：CUDA `cudaMemcpyAsync`、昇腾 `aclrtMemcpyAsync`、PPU `hggcMemcpyAsync`。**没有异步拷贝符号就 skip**（不会用同步 memcpy 冒充）。
 
 **报什么：** `units_s`（dispatches/s）、每次 `us`；`method` 固定为 `copy`。看下发开销用这个，不要看 `rate_mbs`（每次只搬 64 B）。
 
-**为什么单独做：** 真 Add 下发在 XPU/PPU 上还没有 in-tree kernel（见 §2.12）；如果强行把 D2D 拷贝叫 `launch`，跨后端就是不同量纲。把「同一原语的下发地板」独立成 `dispatch`，四个平台就有一列可直接比的数据；真 Add 下发仍留在 `launch`，只在 method 相同时比。
+**为什么单独做：** 真 Add 下发在 PPU 上还没有 in-tree kernel（见 §2.12）；如果强行把 D2D 拷贝叫 `launch`，跨后端就是不同量纲。把「同一原语的下发地板」独立成 `dispatch`，三个平台就有一列可直接比的数据；真 Add 下发仍留在 `launch`，只在 method 相同时比。
+
+### 2.8b `graph`（step=4，kind=launch，图模式下发）
+
+**测什么：** 一张含 **64 个真 Add 节点**的图，capture/instantiate 放在 prepare/warmup，**计时内只做 graph launch + 一次 sync**。它回答的是“整图 replay 的 host 开销”，和 `launch` 的“每算子 runtime 下发”不是同一个量纲；两个场景各自比，不要混。
+
+**三家实现：**
+
+| 后端 | capture / replay API |
+|---|---|
+| CUDA | `cudaStreamBeginCapture` → 64×`cuLaunchKernel` → `cudaStreamEndCapture` → `cudaGraphInstantiateWithFlags` → `cudaGraphLaunch` |
+| Ascend | `aclmdlRICaptureBegin` → 64×`aclnnAdd` → `aclmdlRICaptureEnd` → `aclmdlRIExecuteAsync` |
+| PPU | `hggcStreamBeginCapture` → 64×provider Add → `hggcStreamEndCapture` → `hggcGraphInstantiate`/`hggcGraphInstantiateWithParams` → `hggcGraphLaunch` |
+
+**怎么测：** 每个 `--iters` 做一次 graph replay，再 `device_sync()`；默认 20 次。`units` 按 `iters × 64` 个图内算子计，`graph_ops_s` 是摊到每个算子的下发/执行速率；`seconds/iters` 是每次 graph launch 的墙钟。
+
+**报什么：** `method=add`、`graph_ops_s`、`seconds`；`rate_mbs=0`，`compare` 用 `1/seconds` 排序，并打印每次 graph 的 `us` 和每个算子的 `us`。只和另一份 `graph` 比。
+
+**边界：**
+
+- 图内是 64 个 Add 的微模型，不是完整大模型；真实 decode 图的节点更多，但 graph launch 的 host 成本近似常数，适合看“图模式下发地板”。
+- Ascend 需要 `aclSetAclOpExecutorRepeatable`（CANN 8.2 已确认可用）；PPU 需要 `HOST_CPU_BENCH_ADD_LIB` provider。
+- 没有对应 graph API 的后端会 **skip**，不会用 `launch` 的数字冒充。
+- 图 capture 要求固定地址/形状；本场景的 buffer 是固定分配的。
+- 已验证：Ascend 8.2.RC1 / 910B3（`aclmdlRICapture*` + `aclmdlRIExecuteAsync`）。CUDA / PPU 的 graph 分支已编译，但需要各自机器上跑一次 `--scene graph` 冒烟；PPU 若只有 `hggcGraphInstantiateWithParams`，代码传零初始化的参数块（默认 flags/无 error node）。
 
 ### 2.9 `tokenize`（step=5，kind=cpu）
 
@@ -236,29 +265,31 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 ./run.sh torch --label w24 --out w24-torch.json
 ```
 
-产出场景：`torch-cpu-op`（CPU 小算子 eager，us/op，kind=torch）、`torch-dev-op`（设备小算子 eager，kind=operator，`method=add`）、`torch-dev-h2d` / `torch-dev-d2h`（设备张量拷贝，kind=copy，`host_mem=pageable`）。有 `torch` 且设备后端（cuda/xpu/npu）可用就跑设备部分，否则只有 CPU 部分。这些也走 `report`/`compare`，但 `kind=torch` 不进任何总分，只做逐场景参照；`operator`/`copy` 因场景名不同（`torch-dev-*`）也不会和 C 场景的 `operator`/`h2d`/`d2h` 混，而且 torch 的拷贝源是 pageable，不要拿去和 C 的 pinned 拷贝横比。
+产出场景：`torch-cpu-op`（CPU 小算子 eager，us/op，kind=torch）、`torch-dev-op`（设备小算子 eager，kind=operator，`method=add`）、`torch-dev-h2d` / `torch-dev-d2h`（设备张量拷贝，kind=copy，`host_mem=pageable`）。有 `torch` 且设备后端（cuda/npu；XPU 暂停）可用就跑设备部分，否则只有 CPU 部分。这些也走 `report`/`compare`，但 `kind=torch` 不进任何总分，只做逐场景参照；`operator`/`copy` 因场景名不同（`torch-dev-*`）也不会和 C 场景的 `operator`/`h2d`/`d2h` 混，而且 torch 的拷贝源是 pageable，不要拿去和 C 的 pinned 拷贝横比。
 
 ### 2.12 四个设备后端的统一口径（对比前必读）
 
-目标：**同一场景、同一工作量、同一原语、同一计量边界**。四个后端（CUDA / 昇腾 Ascend / XPU / PPU）按下面这张表执行；`method`、`host_mem` 会写进 JSON，`compare` 只给完全相同口径的行打分。
+> **XPU 暂时停用**：下面涉及 XPU 的行保留作历史参考；当前只需按 **CUDA / Ascend / PPU** 执行。设 `HOST_CPU_BENCH_ENABLE_XPU=1` 可恢复 XPU 探测和 `--backend xpu`。
 
-| 场景 | 统一口径 | 四后端实现 |
+目标：**同一场景、同一工作量、同一原语、同一计量边界**。当前三个后端（CUDA / 昇腾 Ascend / PPU）按下面这张表执行；`method`、`host_mem` 会写进 JSON，`compare` 只给完全相同口径的行打分。
+
+| 场景 | 统一口径 | 实现（XPU 暂时停用） |
 |---|---|---|
-| h2d / d2h | 一次 memcpy + 一次 wait；pinned 优先 | `cudaMemcpy` / `aclrtMemcpy` / `xpu_memcpy` / `hggcMemcpy`（同步）；XPU 异步 API 后立即 wait |
-| dispatch | 64 次 async D2D copy + 1 次 sync | `cudaMemcpyAsync` / `aclrtMemcpyAsync` / XPU async / `hggcMemcpyAsync`，sync 落在同一 queue |
-| launch | 64 次真 Add 下发 + 1 次 sync | CUDA PTX / 昇腾 `aclnnAdd` / XPU、PPU：provider 或 skip |
+| h2d / d2h | 一次 memcpy + 一次 wait；pinned 优先 | `cudaMemcpy` / `aclrtMemcpy` / `hggcMemcpy`（同步） |
+| dispatch | 64 次 async D2D copy + 1 次 sync | `cudaMemcpyAsync` / `aclrtMemcpyAsync` / `hggcMemcpyAsync`，sync 落在同一 queue |
+| launch | 64 次真 Add 下发 + 1 次 sync | CUDA PTX / 昇腾 `aclnnAdd` / PPU：provider 或 skip |
 | operator | H2D A + H2D B + 真 Add + D2H C | 同上（加 pinned/pageable 标记） |
 
 **代码里已经强制对齐的部分：**
 
 1. **同一计量边界**：每次下发后的 sync 都落到下发用的同一个 stream/queue；`device_sync()` 拿不到 sync API 时不会假装完成（PPU「没有 sync 就返回 0」已删掉；XPU 缺 `xpu_wait`/`zeCommandListHostSynchronize` 也会直接拒绝，异步未 sync 直接报错）。
-2. **不允许静默降级**：XPU/PPU 没有真 Add 时默认 **skip**，不再把 D2D 拷贝当成 `launch` 的 Add 数据。要看旧口径必须显式 `--allow-copy-fallback`，JSON 记 `method=copy`。
+2. **不允许静默降级**：PPU 没有真 Add 时默认 **skip**，不再把 D2D 拷贝当成 `launch` 的 Add 数据。要看旧口径必须显式 `--allow-copy-fallback`，JSON 记 `method=copy`。
 3. **昇腾同样规则**：`aclnnAdd` 不可用时默认 skip；`--allow-copy-fallback` 才退 D2D copy，日志和 `method` 都会标出来。
-4. **主机内存类型可见**：`h2d`/`d2h`/`operator` 记录 `host_mem=pinned|pageable`。PPU 若没有 `hggcMallocHost`/`hggcHostAlloc` 一类 API 就只能是 pageable，`compare` 会拒绝和 pinned 的行混比。
+4. **主机内存类型可见**：`h2d`/`d2h`/`operator` 记录 `host_mem=pinned|pageable`。PPU 已确认 `hggcMallocHost(void**,size_t)` / `hggcFreeHost(void*)`；`hggcHostAlloc` 是 3 参数（fallback 传 `flags=0`），所以 PPU 可以是 pinned。申请不到 pinned 时退回 pageable，`compare` 会拒绝和 pinned 的行混比。
 5. **同一入口 / 同一 idle 规则**：`--backend` 增加 `npu` 别名；`HOST_CPU_BENCH_ASSUME_IDLE` 对所有后端生效，但仅当只请求了一个后端时可用。
-6. **compare 端兜底**：同一场景两边 `method`、`host_mem` 或 `checksum` 不同 → `points=null` + 点评，不产出误导性的 100 分。
+6. **compare 端兜底**：同一场景两边 `method`、`host_mem`、`build.native` 或 `checksum` 不同 → `points=null` + 点评，不产出误导性的 100 分。
 
-**怎么在 XPU/PPU 上拿到真 Add：**
+**怎么在 PPU 上拿到真 Add（XPU 暂停，恢复后同一套 provider 也适用）：**
 
 - **A. 外挂 provider（推荐，不用改本仓库）**：把平台 Add kernel 编成一个小 `.so`，实现 `device.h` 里的 `hb_add_setup` / `hb_add_enqueue` / `hb_add_sync`（可选 `hb_add_teardown`），然后：
 
@@ -267,12 +298,22 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
     ./run.sh run --scene launch --backend ppu --label ppu --out ppu-launch.json
   ```
 
-  provider 必须在 `hb_add_enqueue` 里只做「一次 `c=a+b` 的异步下发」并立刻返回；`hb_add_setup` 会拿到本进程的设备号、stream 和（Intel XPU 的）Level Zero context/device。这样 CUDA/Ascend/XPU/PPU 的 host 侧结构完全一致，`method` 都是 `add`。
-- **B. 在树内接各平台 kernel**：XPU 昆仑芯 `xpu_launch_async` + 平台编译的 kernel；Intel XPU `zeModuleCreate` / `zeKernelCreate` + SPIR-V Add；PPU `hggcLaunchKernel` + code object。需要对应 SDK 头文件和编译好的 kernel。接完以后同样记 `method=add`。
+  provider 必须在 `hb_add_enqueue` 里只做「一次 `c=a+b` 的异步下发」并立刻返回；`hb_add_setup` 会拿到本进程的设备号、stream（XPU 恢复后还会给 Level Zero context/device）。PPU 直接用 `hggcSetDevice(env->device_id)` + `hggcLaunchKernel`；这样 CUDA/Ascend/PPU 的 host 侧结构完全一致，`method` 都是 `add`。
+
+  仓库里已带 PPU 模板：[providers/ppu_hb_add.cu](providers/ppu_hb_add.cu) + [providers/build_ppu.sh](providers/build_ppu.sh)。在 PPU 机器上：
+
+  ```bash
+  bash providers/build_ppu.sh        # hgcc -O2 -arch=native -shared -fPIC ...
+  HOST_CPU_BENCH_ADD_LIB=$PWD/providers/libhbadd_ppu.so \
+    ./run.sh run --scene launch --backend ppu --cpu 0 --iters 20 --label ppu --out ppu-launch.json
+  ```
+
+  预期 JSON 里 `"method": "add"`，`h2d`/`operator` 的 `host_mem` 为 `pinned`（PPU SDK 已确认 `hggcMallocHost`）。
+- **B. 在树内接各平台 kernel**：PPU 用 `hggcLaunchKernel` + 一个 `__global__ add`（`add.cu` 已验证）；XPU 恢复后再接 `xpu_launch_async` / Level Zero。需要对应 SDK 头文件和编译好的 kernel。接完以后同样记 `method=add`。
 
 **还缺什么（要你提供）：** 见 §6 的清单。
 
-**今天就能直接横比的数据**：`dispatch`（四个后端同一原语，XPU 昆仑芯的异步性待 §6 确认）；`h2d`/`d2h` 在 `host_mem` 相同时可比；`launch`/`operator` 只在 `method` 相同的两台机器之间比（CUDA↔昇腾 原生 Add，或两边挂同一套 provider）。
+**今天就能直接横比的数据**：`dispatch`（CUDA/Ascend/PPU 同一原语）；`h2d`/`d2h` 在 `host_mem` 相同时可比；`graph` 只和另一份 `graph` 比（64 节点图 replay）；`launch`/`operator` 只在 `method` 相同的两台机器之间比（CUDA↔昇腾 原生 Add，或两边挂同一套 provider）。
 
 不单独做的项（刻意合并或排除）：
 
@@ -316,8 +357,8 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 | `cpu_util` | 进程 CPU 时间 / 墙钟 | 接近 1 = 核在干活；`<0.2` 多半在等设备/IO，这行不当算力分 |
 | `idle_check.busy_pct` | 开跑前 1 秒，绑定核非 idle 占比（user/system/irq，不含 iowait） | 默认阈值 5%，超了告警。核上已有别人时 `rate_mbs`/`ipc` 会偏 |
 | `idle_check.warn` | 是否超过 `--busy-pct` | 真要空闲核：换 `--cpu`，或 `--fail-if-busy` |
-| `build.native` | 该 JSON 是否由 `-march=native` 的二进制产出 | CPU 场景两边必须同为 true 或同为 false |
-| `skipped` / `skip_reason` | 没跑 | 缺实现、method 不可比（如 XPU 没 Add kernel）或形状非法；`reason` 里会写下一步怎么开 |
+| `build.native` | 该 JSON 是否由 `-march=native` 的二进制产出 | CPU 场景两边必须同为 true 或同为 false；不同则该场景 `points=null`（不再只告警） |
+| `skipped` / `skip_reason` | 没跑 | 缺实现、method 不可比（如 PPU 没 provider）或形状非法；`reason` 里会写下一步怎么开 |
 | `bind_cpu` | 绑的逻辑 CPU 编号 | 记录用，确认没绑到忙核 |
 
 1% 闲核阈值过严（定时器、ksoftirqd 经常 >1%），所以默认 5%。
@@ -343,7 +384,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 2. `--native` 两边同开或同关；JSON 的 `build.native` 必须一致。默认关 = 可移植 `-O3`，比的是同一份标量代码。  
 3. 绑空闲物理核；看 `idle_check`。  
 4. checksum 一致。  
-5. **插卡场景**：`device_check.ok=true`；同一场景的 `method` 和 `host_mem` 必须一致；同一型号/同代卡，驱动与 SDK（CUDA/CANN/XPU/PPU）版本记下来一起比。  
+5. **插卡场景**：`device_check.ok=true`；同一场景的 `method` 和 `host_mem` 必须一致；同一型号/同代卡，驱动与 SDK（CUDA/CANN/PPU）版本记下来一起比。  
 6. **锁卡状态**：独占整卡，不开 MPS/MIG/虚拟化切分；时钟策略（nvidia-smi -lgc、npu-smi set -t ...）两边一致，PCIe 代数/宽度一致。  
 7. 不要把 spec / copy / launch / operator / dispatch 和 `cpu` 场景合成一个「谁 CPU 更强」。  
 8. `dataloader` 不是磁盘测试；磁盘带宽请另测。  
@@ -358,22 +399,22 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 3. 新 `.c` 写入 `Makefile` 的 `SRC`。  
 4. 在本 README 补「测什么 / 报什么 / 为什么 HostBound」。
 
-H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|xpu|ppu` 调真实拷贝和 Add；没有空闲卡就报错退出，不要用 CPU `memcpy` 冒充，也不要把 D2D 拷贝默认当成 Add 下发。
+H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷贝和 Add（XPU 暂停，`HOST_CPU_BENCH_ENABLE_XPU=1` 恢复）；没有空闲卡就报错退出，不要用 CPU `memcpy` 冒充，也不要把 D2D 拷贝默认当成 Add 下发。
 
 ---
 
 ## 6. 跨后端对齐还缺的输入
 
-下面这些不是代码能猜出来的，需要环境/厂商信息。补齐前，四个后端能直接横比的只有 `h2d`/`d2h`（host_mem 相同）和 `dispatch`。
+下面这些不是代码能猜出来的，需要环境/厂商信息。补齐前，CUDA/Ascend/PPU 能直接横比的只有 `h2d`/`d2h`（host_mem 相同）和 `dispatch`。
 
 | 后端 | 缺什么 | 用来做什么 |
 |---|---|---|
-| 通用 | 四台机器各自实际是哪种卡（CUDA 型号 / Ascend 型号 / XPU 是昆仑芯还是 Intel / PPU 型号）、驱动与 SDK 版本、卡数 | 固定对比口径，避免同后端不同代卡混比 |
+| 通用 | 三台机器各自实际是哪种卡（CUDA 型号 / Ascend 型号 / PPU 型号）、驱动与 SDK 版本、卡数 | 固定对比口径，避免同后端不同代卡混比 |
 | 通用 | 是否能独占整卡（无 MPS/MIG/vGPU）、是否允许把时钟锁到固定频率、PCIe 代数/宽度 | 减少设备侧抖动；否则 `h2d`/`dispatch` 的差异会被拓扑和频率污染 |
-| XPU 昆仑芯 | `libxpurt.so` 里是否存在真正的异步拷贝/下发符号（如 `xpu_memcpy_async`、`xpu_launch_async`）及其签名；平台编译好的 Add kernel（xclbin/fatbin 等）和 module load 接口 | 把 `dispatch` 从「可能是同步 memcpy 串行」改成真异步；给出 `method=add` 的 `launch`/`operator` |
-| XPU Intel | 能否用 Level Zero `zeModuleCreate`/`zeKernelCreate`/`zeCommandListAppendLaunchKernel`；一个 Add 的 SPIR-V；`zeMemAllocHost` 是否可作 pinned | 同上；Intel XPU 还要确认 context/device 传给 provider 的方式 |
+| XPU 昆仑芯 | **暂停**，暂不收集 | 恢复 XPU（`HOST_CPU_BENCH_ENABLE_XPU=1`）时再看 |
+| XPU Intel | **暂停**，暂不收集 | 同上 |
 | 昇腾 | 现场 CANN 版本里 `aclnnAdd` 是否可用（8.x 可能报 561103）；不可用时是否允许 copy 口径 | 决定 `method=add` 还是必须 `--allow-copy-fallback` |
-| PPU | `libhggcrt.so` 里 pinned host API 的真实名字/签名（`hggcMallocHost`? `hggcHostAlloc`?）、stream/sync API 名字、kernel load/launch（`hggcLaunchKernel`）签名，以及一个编译好的 Add code object | 让 PPU 的 `host_mem` 能到 pinned；给出 `method=add` 的 `launch`/`operator` |
-| 任意后端 | 如果不想在树内接 kernel：提供一个实现 `hb_add_setup`/`hb_add_enqueue`/`hb_add_sync` 的小 `.so`（见 §2.12 A） | 用同一套 host 侧结构在所有后端跑真 Add |
+| PPU | 已确认：`hggcMallocHost(void**,size_t)`、`hggcFreeHost(void*)`、`hggcHostAlloc(void**,size_t,unsigned)`、`hggcMemcpyAsync`、`hggcStreamCreate/Synchronize`、`hggcLaunchKernel`；编译命令 `hgcc -O2 -arch=native add.cu -o add` 已跑通。provider 源码在本仓库 [providers/ppu_hb_add.cu](providers/ppu_hb_add.cu) | 只需在 PPU 机器上 `bash providers/build_ppu.sh` 产出 `libhbadd_ppu.so`，再用 `HOST_CPU_BENCH_ADD_LIB` 跑 `launch`/`operator` |
+| 任意后端 | 如果不想在树内接 kernel：提供一个实现 `hb_add_setup`/`hb_add_enqueue`/`hb_add_sync` 的小 `.so`（见 §2.12 A） | 用同一套 host 侧结构在所有后端跑真 Add；PPU 推荐这条 |
 
 补齐方式：把上表右列对应的 SDK 头文件/符号表/内核文件给到仓库维护者，或在目标机上直接编译 `device.h` 里的 provider 接口。

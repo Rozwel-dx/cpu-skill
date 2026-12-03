@@ -33,9 +33,10 @@ static void usage(void) {
         "  --scene NAME       dataloader | h2d | d2h | preprocess | launch |\n"
         "                     operator | dispatch | tokenize | agent | all\n"
         "                     (speccpu is step 1; run it through ./run.sh)\n"
-        "  --backend NAME     cpu | auto | ascend/npu | cuda/gpu | xpu | ppu\n"
+        "  --backend NAME     cpu | auto | ascend/npu | cuda/gpu | ppu\n"
         "                     (default cpu; device scenes treat cpu as auto)\n"
-        "  --device N         only this GPU/NPU/XPU/PPU id (default -1 = first idle card)\n"
+        "                     (xpu temporarily disabled; HOST_CPU_BENCH_ENABLE_XPU=1 re-enables)\n"
+        "  --device N         only this GPU/NPU/PPU id (default -1 = first idle card)\n"
         "  --cpu N            bind this physical CPU (default 0, -1 = no bind)\n"
         "  --iters N          timed iterations (default 20)\n"
         "  --warmup N         warmup iterations (default 1)\n"
@@ -202,7 +203,7 @@ static int run_one(const struct scene *sc, struct scene_cfg *cfg, int cpu, struc
         if (!device_ready()) {
             rec->skipped = 1;
             snprintf(rec->skip_reason, sizeof(rec->skip_reason), "%s",
-                     "no idle accelerator (NPU/GPU/XPU/PPU)");
+                     "no idle accelerator (NPU/GPU/PPU)");
             printf("result scene=%s skipped=1 reason=%s\n", sc->name, rec->skip_reason);
             return 4;
         }

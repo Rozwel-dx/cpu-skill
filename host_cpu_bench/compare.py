@@ -144,14 +144,14 @@ GLOSSARY = [
         "name": "build.native",
         "role": "gate",
         "meaning": "该二进制是否用 -march=native 编译。",
-        "how": "对比 CPU 场景（kind=cpu/mt）时两边必须同开或同关。",
+        "how": "对比 CPU 场景（kind=cpu/mt）时两边必须同开或同关；不同则该场景 points=null。",
         "not": "一边 native、一边默认 -O3 时，比的是不同 ISA 代码，CPU 总分不可信。",
     },
     {
         "name": "device_check",
         "role": "gate",
         "meaning": "插卡场景开跑前的空闲卡检查：backend、device_id、util/进程/显存摘要。",
-        "how": "必须有空闲卡才执行 h2d/d2h/launch/operator/dispatch。空闲 = 计算占用<5%、无 compute 进程、已用显存<容量的10%。GPU 用 nvidia-smi 或 xpu-smi，NPU 用 npu-smi，PPU 用 ppu-smi。失败退出码 4，不跑这些场景。",
+        "how": "必须有空闲卡才执行 h2d/d2h/launch/operator/dispatch。空闲 = 计算占用<5%、无 compute 进程、已用显存<容量的10%。GPU 用 nvidia-smi，NPU 用 npu-smi，PPU 用 ppu-smi（XPU 暂时停用）。失败退出码 4，不跑这些场景。",
         "not": "显存剩余够用不算空闲。忙卡上的拷贝/下发会偏，本工具直接拒绝。",
     },
 ]
@@ -174,10 +174,14 @@ def load_report(path: Path) -> dict:
 
 
 def work_key(run: dict) -> tuple:
-    # Join by scene + shape + iters, not backend: ARM/ascend vs x86/xpu
-    # must still pair for HostBound comparison.
+    # Join by scene + shape + iters. SPEC also needs suite+size: intspeed and
+    # fpspeed (or test vs train) are different workloads even with the same
+    # iters/copies and must not be ranked against each other. Device/CPU runs
+    # carry empty strings here, so their pairing is unchanged.
     return (
         run.get("scene"),
+        run.get("spec_suite") or "",
+        run.get("spec_size") or "",
         run.get("n"),
         run.get("c"),
         run.get("h"),
@@ -353,15 +357,20 @@ def comment_scene(scene: dict) -> list[str]:
     elif kind == "copy":
         notes.append("拷贝场景（step=3）看 Host↔设备路径；cpu_util 低时应记为互连/DMA，而不是 CPU 弱。")
     elif kind == "launch":
-        if name == "dispatch":
+        if name == "graph":
             notes.append(
-                "dispatch（step=4）是四个后端同一套 async D2D 下发地板；它不测 Add，"
+                "graph（step=4）是 64 节点 Add 图的整图 replay；只和另一份 graph 比，"
+                "不要和 launch 的 per-op 下发或 dispatch（D2D 拷贝）混成一个分。"
+            )
+        elif name == "dispatch":
+            notes.append(
+                "dispatch（step=4）是三个后端同一套 async D2D 下发地板；它不测 Add，"
                 "看每次下发 us，不要和 launch（真 Add）混成一个分。"
             )
         else:
             notes.append(
                 "launch（step=4）看每次下发墙钟；只有 method=add 之间可比，"
-                "不要和 dispatch（D2D 拷贝）或 operator 整算子混成一个分。"
+                "不要和 graph（整图 replay）、dispatch（D2D 拷贝）或 operator 整算子混成一个分。"
             )
     elif kind == "operator":
         notes.append(
@@ -392,7 +401,7 @@ def compare(reports: list[dict]) -> dict:
     overall_mt = {rep["label"]: [] for rep in reports}
 
     for key in keys:
-        scene, n, c, h, w, iters = key
+        scene, spec_suite, spec_size, n, c, h, w, iters = key
         rows = []
         rates = []
         for rep in reports:
@@ -422,12 +431,26 @@ def compare(reports: list[dict]) -> dict:
         host_mems = []
         if kind in ("copy", "operator"):
             host_mems = sorted({gate_value(r, "host_mem") for r in live})
+
+        def build_state(rep: dict) -> str:
+            b = rep.get("build") or {}
+            if "native" not in b:
+                return "unknown"
+            return "true" if b.get("native") else "false"
+
+        natives = []
+        if kind in ("cpu", "mt"):
+            natives = sorted(
+                {build_state(rep) for rep, r in rows if r and not r.get("skipped")}
+            )
         checksums = sorted({r.get("checksum") for r in live if r.get("checksum") is not None})
         incompat = []
         if len(methods) > 1:
             incompat.append("method 不同（%s）" % " vs ".join(methods))
         if len(host_mems) > 1:
             incompat.append("host 内存类型不同（%s）" % " vs ".join(host_mems))
+        if len(natives) > 1:
+            incompat.append("build.native 不同（%s）" % " vs ".join(natives))
         if len(checksums) > 1:
             incompat.append("checksum 不同：两边执行路径/工作量不一致")
         comparable = not incompat
@@ -436,6 +459,7 @@ def compare(reports: list[dict]) -> dict:
             "kind": kind,
             "work": {
                 "n": n, "c": c, "h": h, "w": w, "iters": iters,
+                "spec_suite": spec_suite, "spec_size": spec_size,
                 "backend": "+".join(backends) if backends else "",
             },
             "best_rate_mbs": best,
@@ -512,7 +536,7 @@ def compare(reports: list[dict]) -> dict:
         "rule": "points = 100 * rate / best_rate_in_this_compare; "
         "single-core score = geometric mean of kind=cpu scenes with cpu_util>=0.2; "
         "multi-core score = geometric mean of kind=mt scenes with cpu_util>=1.0; "
-        "scenes with different method/host_mem/checksum get points=null; "
+        "scenes with different method/host_mem/build.native/checksum get points=null; "
         "IPC/miss/mhz are explain-only",
         "glossary": GLOSSARY,
         "totals": totals,
@@ -621,6 +645,8 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
             f"scene={sc['scene']} kind={sc['kind']} "
             f"shape={w['n']}x{w['c']}x{w['h']}x{w['w']} iters={w['iters']}"
         )
+        if w.get("spec_suite"):
+            hdr += f" suite={w['spec_suite']} size={w.get('spec_size') or '?'}"
         if sc.get("methods"):
             hdr += " method=" + "+".join(sc["methods"])
         if sc.get("host_mems"):
@@ -663,6 +689,11 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                     f"  {cpu['label']}: rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}{tag}"
                 )
             us = cpu.get("units_s")
+            if sc.get("scene") == "graph":
+                it = w.get("iters") or 0
+                sec = cpu.get("seconds") or 0
+                if it:
+                    print(f"           us/graph={float(sec) * 1e6 / float(it):.2f}")
             if sc.get("kind") in ("launch", "operator") and us:
                 print(f"           us/unit={1e6 / float(us):.2f}")
             print(

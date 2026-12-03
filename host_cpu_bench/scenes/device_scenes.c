@@ -25,7 +25,7 @@ static size_t tensor_bytes_f32(const struct scene_cfg *cfg) {
 static int need_device(struct scene_result *out) {
     if (device_ready())
         return 0;
-    fail_skip(out, "no idle accelerator (NPU/GPU/XPU/PPU)");
+    fail_skip(out, "no idle accelerator (NPU/GPU/PPU)");
     return -1;
 }
 
@@ -158,6 +158,33 @@ int scene_launch(const struct scene_cfg *cfg, struct scene_result *out) {
     out->iters_done = iters;
     out->bytes_in = nlaunch * (uint64_t)arrays * sizeof(float);
     out->units_done = nlaunch;
+    out->checksum = checksum;
+    return 0;
+}
+
+int scene_graph(const struct scene_cfg *cfg, struct scene_result *out) {
+    memset(out, 0, sizeof(*out));
+    out->unit_name = "graph_ops";
+    if (need_device(out) != 0)
+        return 0;
+    if (device_prepare_graph() != 0)
+        return fail_skip(out, prepare_error("graph prepare failed"));
+
+    out->method = "add";
+    uint64_t checksum = 0;
+    uint64_t iters = cfg->iters;
+    for (uint64_t t = 0; t < iters; t++) {
+        if (device_graph_launch() != 0)
+            return fail_skip(out, "graph launch failed");
+        if (device_sync() != 0)
+            return fail_skip(out, "graph sync failed");
+        checksum += t;
+        checksum += (uint64_t)HOST_BENCH_GRAPH_NODES;
+    }
+
+    out->iters_done = iters;
+    out->bytes_in = 0;
+    out->units_done = iters * HOST_BENCH_GRAPH_NODES;
     out->checksum = checksum;
     return 0;
 }
