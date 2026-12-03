@@ -35,6 +35,45 @@ source_cann() {
   done
 }
 
+# Build the PPU Add provider on demand for launch/operator/graph. This keeps
+# the common case zero-setup: `./run.sh run --scene graph --backend ppu` just
+# works when hgcc + the PPU SDK are present. Set HOST_CPU_BENCH_ADD_LIB to use
+# a prebuilt provider, or HOST_CPU_BENCH_NO_AUTO_PROVIDER=1 to opt out.
+ensure_ppu_provider() {
+  [[ "${HOST_CPU_BENCH_NO_AUTO_PROVIDER:-0}" == "1" ]] && return 0
+  [[ -n "${HOST_CPU_BENCH_ADD_LIB:-}" ]] && return 0
+  [[ "${BACKEND:-}" == "ppu" || "${BACKEND:-}" == "auto" ]] || return 0
+  case "${SCENE:-}" in
+    launch|operator|graph|all) ;;
+    *) return 0 ;;
+  esac
+  local a
+  for a in "${EXTRA[@]:-}"; do
+    [[ "$a" == "--allow-copy-fallback" ]] && return 0
+  done
+  if [[ "${BACKEND:-}" != "ppu" ]] && ! command -v ppu-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  local so="$ROOT/providers/libhbadd_ppu.so"
+  if [[ -f "$so" ]]; then
+    export HOST_CPU_BENCH_ADD_LIB="$so"
+    return 0
+  fi
+  local cc="${PPU_CC:-hgcc}"
+  if ! command -v "$cc" >/dev/null 2>&1; then
+    return 0
+  fi
+  local log="$ROOT/providers/build_ppu.log"
+  echo "PPU Add provider not found; building $so once..." >&2
+  if bash "$ROOT/providers/build_ppu.sh" >"$log" 2>&1; then
+    export HOST_CPU_BENCH_ADD_LIB="$so"
+    echo "PPU Add provider: $so" >&2
+  else
+    echo "[warn] PPU provider build failed; see $log" >&2
+    tail -n 20 "$log" >&2 || true
+  fi
+}
+
 usage() {
   cat <<'EOF'
 usage: ./run.sh <command> [args]
@@ -171,6 +210,7 @@ cmd_run() {
 
   if [[ "$want_c" == 1 ]]; then
     source_cann
+    ensure_ppu_provider
 
     # Rebuild if the toolchain/environment changed (e.g. compiled on the host,
     # then run inside a container with a different glibc). `make` alone only

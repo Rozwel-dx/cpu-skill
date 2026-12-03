@@ -1,8 +1,20 @@
 # PPU Add provider
 
 `ppu_hb_add.cu` is the out-of-tree Add kernel used by host_cpu_bench's
-`launch`/`operator` scenes on PPU. It implements the ABI in
+`launch`/`operator`/`graph` scenes on PPU. It implements the ABI in
 `include/device.h` (`hb_add_setup` / `hb_add_enqueue` / `hb_add_sync`).
+
+`run.sh` auto-builds `providers/libhbadd_ppu.so` on demand when:
+
+- `--backend ppu` (or `auto` on a host with `ppu-smi`), and
+- the scene is `launch` / `operator` / `graph` / `all`, and
+- `HOST_CPU_BENCH_ADD_LIB` is not already set, and
+- `hgcc` + the PPU SDK are present.
+
+So the normal command is just `./run.sh run --scene graph --backend ppu ...`.
+Set `HOST_CPU_BENCH_NO_AUTO_PROVIDER=1` to disable auto-build, or
+`HOST_CPU_BENCH_ADD_LIB=/path/libhbadd_ppu.so` to use a prebuilt provider.
+The manual build below is still useful for CI or when debugging the provider.
 
 The kernel and launch method are copied from the working PPU reference
 (`add.cu` / `launch.cu`): a `__global__` `c[i] = a[i] + b[i]` launched with

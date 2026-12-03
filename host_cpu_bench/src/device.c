@@ -210,6 +210,8 @@ static int (*hggcSetDevice)(int);
 static int (*hggcMemcpy)(void *, const void *, size_t, int);
 static int (*hggcMemcpyAsync)(void *, const void *, size_t, int, void *);
 static int (*hggcDeviceSynchronize)(void);
+static const char *(*hggcGetErrorString)(int);
+static int (*hggcGetLastError)(void);
 static int (*hggcStreamCreate)(void **);
 static int (*hggcStreamDestroy)(void *);
 static int (*hggcStreamSynchronize)(void *);
@@ -280,6 +282,23 @@ static int xpu_enabled(void) {
 
 static void set_last_err(const char *msg) {
     snprintf(g_last_err, sizeof(g_last_err), "%s", msg ? msg : "");
+}
+
+/* PPU graph failures are usually API/params errors; keep the rc and the
+ * vendor string so the skip_reason is actionable. */
+static void set_ppu_err(const char *what, int rc) {
+    char buf[256];
+    const char *s = NULL;
+    if (hggcGetErrorString && rc)
+        s = hggcGetErrorString(rc);
+    if (!s && hggcGetLastError) {
+        int le = hggcGetLastError();
+        if (le && hggcGetErrorString)
+            s = hggcGetErrorString(le);
+    }
+    snprintf(buf, sizeof(buf), "%s failed rc=%d%s%s", what, rc,
+             s ? ": " : "", s ? s : "");
+    set_last_err(buf);
 }
 
 static int run_cmd(const char *cmd, char *buf, size_t n) {
@@ -1500,6 +1519,8 @@ static int ppu_bind_syms(void) {
     if (!hggcSetDevice)
         return -1;
     hggcDeviceSynchronize = (void *)sym(g_lib_ppu, "hggcDeviceSynchronize");
+    hggcGetErrorString = (void *)sym(g_lib_ppu, "hggcGetErrorString");
+    hggcGetLastError = (void *)sym(g_lib_ppu, "hggcGetLastError");
     hggcStreamCreate = (void *)sym(g_lib_ppu, "hggcStreamCreate");
     hggcStreamDestroy = (void *)sym(g_lib_ppu, "hggcStreamDestroy");
     hggcStreamSynchronize = (void *)sym(g_lib_ppu, "hggcStreamSynchronize");
@@ -2666,8 +2687,10 @@ int device_prepare_graph(void) {
             set_last_err("PPU graph needs HOST_CPU_BENCH_ADD_LIB provider");
             return -1;
         }
-        if (hggcStreamBeginCapture(g_stream, 0) != 0) {
-            set_last_err("hggcStreamBeginCapture failed");
+        int rc = hggcStreamBeginCapture(g_stream, 0);
+        int tried = 0;
+        if (rc != 0) {
+            set_ppu_err("hggcStreamBeginCapture", rc);
             return -1;
         }
         for (int k = 0; k < HOST_BENCH_GRAPH_NODES; k++) {
@@ -2678,8 +2701,13 @@ int device_prepare_graph(void) {
                 return -1;
             }
         }
-        if (hggcStreamEndCapture(g_stream, &g_graph) != 0) {
-            set_last_err("hggcStreamEndCapture failed");
+        rc = hggcStreamEndCapture(g_stream, &g_graph);
+        if (rc != 0) {
+            set_ppu_err("hggcStreamEndCapture", rc);
+            return -1;
+        }
+        if (!g_graph) {
+            set_last_err("hggcStreamEndCapture returned NULL graph");
             return -1;
         }
         if (hggcGraphInstantiateWithParams) {
@@ -2687,17 +2715,28 @@ int device_prepare_graph(void) {
              * defaults (flags=0, no error node/log). */
             unsigned char params[256];
             memset(params, 0, sizeof(params));
-            if (hggcGraphInstantiateWithParams(&g_graph_exec, g_graph, params) != 0) {
-                set_last_err("hggcGraphInstantiateWithParams failed");
-                return -1;
+            tried = 1;
+            rc = hggcGraphInstantiateWithParams(&g_graph_exec, g_graph, params);
+            if (rc != 0) {
+                set_ppu_err("hggcGraphInstantiateWithParams", rc);
+                g_graph_exec = NULL;
+            } else if (!g_graph_exec) {
+                set_last_err("hggcGraphInstantiateWithParams returned NULL exec");
             }
-        } else if (hggcGraphInstantiate) {
-            if (hggcGraphInstantiate(&g_graph_exec, g_graph, 0) != 0) {
-                set_last_err("hggcGraphInstantiate failed");
-                return -1;
+        }
+        if (!g_graph_exec && hggcGraphInstantiate) {
+            tried = 1;
+            rc = hggcGraphInstantiate(&g_graph_exec, g_graph, 0);
+            if (rc != 0) {
+                set_ppu_err("hggcGraphInstantiate", rc);
+                g_graph_exec = NULL;
+            } else if (!g_graph_exec) {
+                set_last_err("hggcGraphInstantiate returned NULL exec");
             }
-        } else {
-            set_last_err("PPU graph instantiate API unavailable");
+        }
+        if (!g_graph_exec) {
+            if (!tried)
+                set_last_err("PPU graph instantiate API unavailable");
             return -1;
         }
     } else {
@@ -2726,8 +2765,13 @@ int device_graph_launch(void) {
         return 0;
     }
     if (g_kind == DEV_PPU) {
-        if (!hggcGraphLaunch || hggcGraphLaunch(g_graph_exec, g_stream) != 0) {
-            set_last_err("hggcGraphLaunch failed");
+        if (!hggcGraphLaunch) {
+            set_last_err("hggcGraphLaunch unavailable");
+            return -1;
+        }
+        int rc = hggcGraphLaunch(g_graph_exec, g_stream);
+        if (rc != 0) {
+            set_ppu_err("hggcGraphLaunch", rc);
             return -1;
         }
         return 0;

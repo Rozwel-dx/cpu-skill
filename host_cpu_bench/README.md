@@ -230,10 +230,10 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 **边界：**
 
 - 图内是 64 个 Add 的微模型，不是完整大模型；真实 decode 图的节点更多，但 graph launch 的 host 成本近似常数，适合看“图模式下发地板”。
-- Ascend 需要 `aclSetAclOpExecutorRepeatable`（CANN 8.2 已确认可用）；PPU 需要 `HOST_CPU_BENCH_ADD_LIB` provider。
+- Ascend 需要 `aclSetAclOpExecutorRepeatable`（CANN 8.2 已确认可用）；PPU 的 provider 由 `run.sh` 在 `launch`/`operator`/`graph` 场景自动检测并构建（`HOST_CPU_BENCH_ADD_LIB` 已设置时直接使用）。
 - 没有对应 graph API 的后端会 **skip**，不会用 `launch` 的数字冒充。
 - 图 capture 要求固定地址/形状；本场景的 buffer 是固定分配的。
-- 已验证：Ascend 8.2.RC1 / 910B3（`aclmdlRICapture*` + `aclmdlRIExecuteAsync`）。CUDA / PPU 的 graph 分支已编译，但需要各自机器上跑一次 `--scene graph` 冒烟；PPU 若只有 `hggcGraphInstantiateWithParams`，代码传零初始化的参数块（默认 flags/无 error node）。
+- 已验证：Ascend 8.2.RC1 / 910B3（`aclmdlRICapture*` + `aclmdlRIExecuteAsync`）。CUDA / PPU 的 graph 分支已编译，但需要各自机器上跑一次 `--scene graph` 冒烟；PPU 若只有 `hggcGraphInstantiateWithParams`，代码传零初始化的参数块（默认 flags/无 error node）。PPU 这一步失败时会带 `rc` 和 `hggcGetErrorString`，先按 SDK 头里的 `hggcGraphInstantiateParams` 核对 `flags`/`uploadStream` 等字段再判断。
 
 ### 2.9 `tokenize`（step=5，kind=cpu）
 
@@ -302,7 +302,13 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
   provider 必须在 `hb_add_enqueue` 里只做「一次 `c=a+b` 的异步下发」并立刻返回；`hb_add_setup` 会拿到本进程的设备号、stream（XPU 恢复后还会给 Level Zero context/device）。PPU 直接用 `hggcSetDevice(env->device_id)` + `hggcLaunchKernel`；这样 CUDA/Ascend/PPU 的 host 侧结构完全一致，`method` 都是 `add`。
 
-  仓库里已带 PPU 模板：[providers/ppu_hb_add.cu](providers/ppu_hb_add.cu) + [providers/build_ppu.sh](providers/build_ppu.sh)。在 PPU 机器上：
+  仓库里已带 PPU 模板：[providers/ppu_hb_add.cu](providers/ppu_hb_add.cu) + [providers/build_ppu.sh](providers/build_ppu.sh)。`run.sh` 在 `launch`/`operator`/`graph` 场景会自动构建 provider，正常只需要：
+
+  ```bash
+  ./run.sh run --scene graph --backend ppu --cpu 0 --iters 20 --label ppu --out ppu-graph.json
+  ```
+
+  需要手动构建（CI/调试）时：
 
   ```bash
   bash providers/build_ppu.sh        # hgcc -O2 -arch=native -shared -fPIC ...
@@ -416,7 +422,7 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 | XPU 昆仑芯 | **暂停**，暂不收集 | 恢复 XPU（`HOST_CPU_BENCH_ENABLE_XPU=1`）时再看 |
 | XPU Intel | **暂停**，暂不收集 | 同上 |
 | 昇腾 | 现场 CANN 版本里 `aclnnAdd` 是否可用（8.x 可能报 561103）；不可用时是否允许 copy 口径 | 决定 `method=add` 还是必须 `--allow-copy-fallback` |
-| PPU | 已确认：`hggcMallocHost(void**,size_t)`、`hggcFreeHost(void*)`、`hggcHostAlloc(void**,size_t,unsigned)`、`hggcMemcpyAsync`、`hggcStreamCreate/Synchronize`、`hggcLaunchKernel`；编译命令 `hgcc -O2 -arch=native add.cu -o add` 已跑通。provider 源码在本仓库 [providers/ppu_hb_add.cu](providers/ppu_hb_add.cu) | 只需在 PPU 机器上 `bash providers/build_ppu.sh` 产出 `libhbadd_ppu.so`，再用 `HOST_CPU_BENCH_ADD_LIB` 跑 `launch`/`operator` |
+| PPU | 已确认：`hggcMallocHost(void**,size_t)`、`hggcFreeHost(void*)`、`hggcHostAlloc(void**,size_t,unsigned)`、`hggcMemcpyAsync`、`hggcStreamCreate/Synchronize`、`hggcLaunchKernel`；编译命令 `hgcc -O2 -arch=native add.cu -o add` 已跑通。provider 源码在本仓库 [providers/ppu_hb_add.cu](providers/ppu_hb_add.cu)，`run.sh` 会自动构建 | 跑 `launch`/`operator`/`graph` 即可；需要手动时 `bash providers/build_ppu.sh` |
 | 任意后端 | 如果不想在树内接 kernel：提供一个实现 `hb_add_setup`/`hb_add_enqueue`/`hb_add_sync` 的小 `.so`（见 §2.12 A） | 用同一套 host 侧结构在所有后端跑真 Add；PPU 推荐这条 |
 
 补齐方式：把上表右列对应的 SDK 头文件/符号表/内核文件给到仓库维护者，或在目标机上直接编译 `device.h` 里的 provider 接口。
