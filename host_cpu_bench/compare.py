@@ -490,6 +490,14 @@ def compare(reports: list[dict]) -> dict:
                 "checksum": run.get("checksum"),
                 "spec_score": run.get("spec_score"),
                 "spec_metric": run.get("spec_metric"),
+                "spec_benchmarks": len(run.get("benchmarks") or []),
+                "spec_progress": run.get("spec_progress"),
+                "runcpu_seconds": run.get("runcpu_seconds"),
+                "spec_runcpu_rc": run.get("spec_runcpu_rc"),
+                "spec_cmd": run.get("spec_cmd"),
+                "spec_runcpu_log": run.get("spec_runcpu_log"),
+                "spec_timed_out": run.get("spec_timed_out"),
+                "spec_result": run.get("spec_result"),
                 "points": None if points is None else round(points, 1),
                 "incomparable": not comparable,
                 "explain": {
@@ -660,6 +668,38 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                 continue
             if cpu.get("skipped"):
                 print(f"  {cpu['label']}: skipped ({cpu.get('skip_reason')})")
+                if sc.get("kind") == "spec":
+                    prog = cpu.get("spec_progress") or {}
+                    last = prog.get("last") or {}
+                    if last.get("benchmark"):
+                        print(
+                            "           进度  "
+                            f"phase={last.get('phase')} benchmark={last.get('benchmark')} "
+                            f"iteration={last.get('iteration') or '?'} "
+                            f"started={prog.get('started') or 0} "
+                            f"completed={len(prog.get('completed') or [])}"
+                        )
+                    by_phase = prog.get("completed_by_phase") or {}
+                    st_phase = prog.get("started_by_phase") or {}
+                    if by_phase:
+                        print(
+                            "           phases  "
+                            + " ".join(
+                                f"{k}={len(v)}/{st_phase.get(k, 0)}"
+                                for k, v in sorted(by_phase.items())
+                            )
+                        )
+                    if cpu.get("runcpu_seconds") is not None:
+                        print(
+                            "           runcpu  "
+                            f"seconds={cpu.get('runcpu_seconds')} "
+                            f"rc={cpu.get('spec_runcpu_rc')} "
+                            f"benchmarks={cpu.get('spec_benchmarks') or 0}/10"
+                        )
+                    if cpu.get("spec_cmd"):
+                        print(f"           cmd     {cpu.get('spec_cmd')}")
+                    if cpu.get("spec_runcpu_log"):
+                        print(f"           log     {cpu.get('spec_runcpu_log')}")
                 continue
             ex = cpu.get("explain") or {}
             extra = f"  {cpu['note']}" if cpu.get("note") else ""

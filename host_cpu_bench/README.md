@@ -127,6 +127,8 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 默认 `--spec-size train`、`--spec-iters 3`：**SPEC 需要 ≥3 次迭代、非 test 工作量才会算出比值**。`test` 只做“能编译、能跑完”的验证，**永远不产出分数**（成功时 `skipped=1 reason=...`，退出 0；失败退出 1）。正式发表分用 `--spec-size ref`（整套 intspeed 往往数小时，默认超时 6h，可用 `--spec-timeout` 或 `SPEC_TIMEOUT` 调整）。
 
+`--spec-timeout` 是**整次 `runcpu`** 的墙钟（含编译，除非 `--spec-no-build`），不是单 benchmark。超时仍会写 JSON，但 `skipped=1`、`spec_score=null`；报告会带 `spec_progress`（最后 phase/benchmark/iteration、started/completed，以及分阶段 `train=11/11 refspeed=11/19`）、`runcpu_seconds`、`spec_runcpu_rc`、`spec_cmd` 和 `spec_runcpu_log`，用于判断卡在哪一步。超时的分数不可用，`compare` 会忽略该 run；`--allow-skip` 只改退出码，不会把超时变成有效成绩。`train` 的 7200s 对 10 个 benchmark × 3 次迭代 + 编译可能偏紧，建议显式放宽或先 build 后加 `--spec-no-build`。
+
 **只接受本次 runcpu 新生成的结果文件**：文件名必须匹配 `CPU2017.*.<suite>.<size>.txt` 且在本次运行后创建/更新；跑失败/超时不会回退到上一次的旧结果。一个 run 必须包含该套件全部 10 个 benchmark 且 ratio 全部有效，否则记为 skip，不给分。
 
 **报什么：** `spec_score`（如 `SPECspeed2017_int_base`；没有 metric 时用各子项 ratio 的几何平均，metric 记 `geo_mean_ratio`）、各子项 `benchmarks[]`。`seconds` 是各 benchmark 运行时间之和（不含编译），`runcpu_seconds` 是整个 runcpu 墙钟（含编译），排查冷启动看后者。`kind=spec` 不进 CPU 几何平均。

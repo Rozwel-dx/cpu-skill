@@ -350,6 +350,57 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
             pass
 
 
+def _runcpu_progress(lines: list[str]) -> dict:
+    """Best-effort progress from runcpu's stdout, for timeout diagnostics.
+
+    A timeout can kill runcpu before it writes a result file; the JSON should
+    still say which phase/benchmark it reached instead of only "skipped".
+    """
+    run_re = re.compile(
+        r"^\s*Running\s+(?:\(#(\d+)\)\s+)?(\d{3}\.[A-Za-z0-9_]+)\s+(\S+)"
+    )
+    cmp_re = re.compile(
+        r"benchspec/CPU/(\d{3}\.[A-Za-z0-9_]+)/run/.*compare\.cmd"
+    )
+    started: list[dict] = []
+    completed: list[str] = []
+    phases: set[str] = set()
+    started_by_phase: dict[str, int] = {}
+    completed_by_phase: dict[str, set[str]] = {}
+    last: dict | None = None
+    run_dir_phase = re.compile(r"run_base_([A-Za-z0-9]+)_")
+    for line in lines:
+        m = run_re.match(line)
+        if m:
+            phase = m.group(3)
+            last = {
+                "iteration": m.group(1),
+                "benchmark": m.group(2),
+                "phase": phase,
+            }
+            started.append(last)
+            phases.add(phase)
+            started_by_phase[phase] = started_by_phase.get(phase, 0) + 1
+        m = cmp_re.search(line)
+        if m:
+            name = m.group(1)
+            if name not in completed:
+                completed.append(name)
+            pm = run_dir_phase.search(line)
+            phase = pm.group(1) if pm else "unknown"
+            completed_by_phase.setdefault(phase, set()).add(name)
+    return {
+        "last": last,
+        "started": len(started),
+        "completed": completed,
+        "phases": sorted(phases),
+        "started_by_phase": started_by_phase,
+        "completed_by_phase": {
+            k: sorted(v) for k, v in completed_by_phase.items()
+        },
+    }
+
+
 def run_runcpu(
     root: Path,
     suite: str,
@@ -462,8 +513,10 @@ def run_runcpu(
     parsed["runcpu_seconds"] = elapsed
     parsed["runcpu_rc"] = proc.returncode if proc else -1
     parsed["runcpu_log"] = str(log_path)
+    parsed["cmd"] = cmd
     parsed["config"] = cfg
     parsed["timed_out"] = timed_out
+    parsed["progress"] = _runcpu_progress(lines)
     if timed_out:
         parsed["error"] = f"runcpu timed out after {timeout}s"
     elif not txt:
@@ -486,7 +539,9 @@ def skip_reason_text() -> str:
 
 
 def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
-    score = None if not parsed else parsed.get("spec_score")
+    # A skipped run must not expose a residual/partial score; the raw
+    # benchmarks/result path stay in the record for diagnostics.
+    score = None if (skipped or not parsed) else parsed.get("spec_score")
     seconds = 0.0 if not parsed else float(parsed.get("seconds") or 0)
     units_s = float(score) if score else 0.0
     return {
@@ -527,6 +582,10 @@ def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
         "spec_config": None if not parsed else parsed.get("config"),
         "spec_result": None if not parsed else parsed.get("result_txt"),
         "spec_runcpu_rc": None if not parsed else parsed.get("runcpu_rc"),
+        "spec_progress": None if not parsed else parsed.get("progress"),
+        "spec_cmd": None if not parsed else parsed.get("cmd"),
+        "spec_runcpu_log": None if not parsed else parsed.get("runcpu_log"),
+        "spec_timed_out": bool(parsed and parsed.get("timed_out")),
         "benchmarks": [] if not parsed else parsed.get("benchmarks") or [],
     }
 
