@@ -588,7 +588,15 @@ def host_info_summary(hi: dict) -> str:
     if mem.get("total_kb"):
         parts.append(f"mem={float(mem['total_kb']) / 1024 / 1024:.0f}GiB")
     if dimm.get("dimm_count"):
-        s = f"dimm={dimm['dimm_count']}x{dimm.get('total_gb') or '?'}GB"
+        count = dimm["dimm_count"]
+        total = dimm.get("total_gb")
+        per = (float(total) / count) if total and count else None
+        if per and abs(per - round(per)) < 0.01:
+            s = f"dimm={count}x{per:g}GB"
+        else:
+            s = f"dimm={count} total={total or '?'}GB"
+        if total:
+            s += f" total={float(total):g}GB"
         if dimm.get("types"):
             s += " " + "/".join(dimm["types"])
         configured = dimm.get("configured_speeds_mts") or []
