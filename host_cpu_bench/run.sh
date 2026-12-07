@@ -124,6 +124,8 @@ SPEC CPU 2017 (步骤 1，仅 --scene speccpu 用):
   --spec-iters N   runcpu 迭代次数 (默认 3，SPEC 需 ≥3 才计算比值)
   --spec-copies N  多拷贝数，仅 *rate 套件用 (默认 1)
   --spec-timeout N runcpu 超时秒数 (默认 test 1800 / train 7200 / ref 21600，或 SPEC_TIMEOUT)
+  --spec-no-build  runcpu 加 --nobuild：复用已编译的 binary，跳过编译阶段
+                   (binary 不存在时 runcpu 会失败/无结果；不适合首次运行)
 
 torch 参数:  --label NAME  --out FILE  --iters N
 

@@ -78,6 +78,7 @@ GPU：`nvidia-smi`。NPU：`npu-smi`。PPU：`ppu-smi`。
 | `--spec-iters` | `3` | runcpu 迭代次数；SPEC 需要 ≥3 次才算出比值 |
 | `--spec-copies` | `1` | 仅 `*rate` 套件使用的 copies 数；`*speed` 会忽略 |
 | `--spec-timeout` | 按 size | runcpu 超时秒数：`test` 1800 / `train` 7200 / `ref` 21600；也可用 `SPEC_TIMEOUT` |
+| `--spec-no-build` | 关 | 给 runcpu 加 `--nobuild`，复用已编译 binary、跳过编译；首次运行或 binary 不存在时会失败/无结果 |
 | `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程。**`agent` 场景里 `--cpu` 是 worker 线程的起始核，`run.sh` 会绑 `cpu..cpu+n-1` 整个区间** |
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
