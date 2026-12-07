@@ -503,6 +503,14 @@ def compare(reports: list[dict]) -> dict:
                 ),
                 "spec_benchmarks": len(run.get("benchmarks") or []),
                 "spec_progress": run.get("spec_progress"),
+                "host_dispatch_us": run.get("host_dispatch_us"),
+                "device_span_us": run.get("device_span_us"),
+                "sync_us": run.get("sync_us"),
+                "e2e_us": run.get("e2e_us"),
+                "host_dispatch_total_us": run.get("host_dispatch_total_us"),
+                "device_loop_span_us": run.get("device_loop_span_us"),
+                "sync_total_us": run.get("sync_total_us"),
+                "e2e_total_us": run.get("e2e_total_us"),
                 "runcpu_seconds": run.get("runcpu_seconds"),
                 "spec_runcpu_rc": run.get("spec_runcpu_rc"),
                 "spec_cmd": run.get("spec_cmd"),
@@ -861,6 +869,13 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                     print(f"           us/graph={float(sec) * 1e6 / float(it):.2f}")
             if sc.get("kind") in ("launch", "operator") and us:
                 print(f"           us/unit={1e6 / float(us):.2f}")
+            if sc.get("kind") == "torch" and cpu.get("host_dispatch_us") is not None:
+                print(
+                    "           steps(us): dispatch="
+                    f"{cpu.get('host_dispatch_us')}  device_span="
+                    f"{cpu.get('device_span_us')}  sync={cpu.get('sync_us')}  "
+                    f"e2e={cpu.get('e2e_us')}"
+                )
             print(
                 f"           解释  ipc={ex.get('ipc')}  miss_rate={ex.get('miss_rate')}  "
                 f"mhz={ex.get('mhz')}  cpu_util={ex.get('cpu_util')}  pmu={ex.get('pmu')}"

@@ -478,10 +478,10 @@ EOF
   echo "cpu_range=$CPU_RANGE agent_range=$AGENT_RANGE link_range=$LINK_RANGE iters=$ITERS quick=$QUICK"
 
   # CPU scenes with no replaced equivalent
-  run_one dataloader bash "$ROOT/run.sh" run --scene dataloader --backend cpu --cpu "$CPU_START" --iters "$ITERS" --out "$OUTDIR/dataloader.json"
-  run_one preprocess bash "$ROOT/run.sh" run --scene preprocess --backend cpu --cpu "$CPU_START" --iters "$ITERS" --out "$OUTDIR/preprocess.json"
-  run_one tokenize bash "$ROOT/run.sh" run --scene tokenize --backend cpu --cpu "$CPU_START" --iters "$ITERS" --out "$OUTDIR/tokenize.json"
-  run_one agent bash "$ROOT/run.sh" run --scene agent --backend cpu --cpu-range "$AGENT_RANGE" --iters "$ITERS" --out "$OUTDIR/agent.json"
+  run_one dataloader bash "$ROOT/run.sh" run --scene dataloader --backend cpu --cpu "$CPU_START" --iters "$ITERS" --device "$DEVICE" --out "$OUTDIR/dataloader.json"
+  run_one preprocess bash "$ROOT/run.sh" run --scene preprocess --backend cpu --cpu "$CPU_START" --iters "$ITERS" --device "$DEVICE" --out "$OUTDIR/preprocess.json"
+  run_one tokenize bash "$ROOT/run.sh" run --scene tokenize --backend cpu --cpu "$CPU_START" --iters "$ITERS" --device "$DEVICE" --out "$OUTDIR/tokenize.json"
+  run_one agent bash "$ROOT/run.sh" run --scene agent --backend cpu --cpu-range "$AGENT_RANGE" --iters "$ITERS" --device "$DEVICE" --out "$OUTDIR/agent.json"
 
   # multi-size link (replaces single-size h2d/d2h)
   local LINK_EXTRA=()
@@ -494,36 +494,36 @@ EOF
   # new CPU compute / codec
   run_one numpy bash "$ROOT/run.sh" run --scene numpy-compute --cpu-range "$CPU_RANGE" \
     --ops matmul,add,mul,exp,tanh,sum --matrix "$NUMPY_MATRIX" --elements "$NUMPY_ELEMS" \
-    --iters "$NUMPY_ITERS" --out "$OUTDIR/numpy.json"
+    --iters "$NUMPY_ITERS" --device "$DEVICE" --out "$OUTDIR/numpy.json"
 
   run_one codec-base64 bash "$ROOT/run.sh" run --scene codec --codec base64 --size "$CODEC_SIZE" \
-    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-base64.json"
+    --cpu-range "$CPU_RANGE" --iters 1 --device "$DEVICE" --out "$OUTDIR/codec-base64.json"
   run_one codec-gzip bash "$ROOT/run.sh" run --scene codec --codec gzip --size "$CODEC_SIZE" \
-    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-gzip.json"
+    --cpu-range "$CPU_RANGE" --iters 1 --device "$DEVICE" --out "$OUTDIR/codec-gzip.json"
   run_one codec-zstd bash "$ROOT/run.sh" run --scene codec --codec zstd --size "$CODEC_SIZE" \
-    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-zstd.json"
+    --cpu-range "$CPU_RANGE" --iters 1 --device "$DEVICE" --out "$OUTDIR/codec-zstd.json"
   run_one codec-targz bash "$ROOT/run.sh" run --scene codec --codec tar.gz --size "$CODEC_SIZE" \
-    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-targz.json"
+    --cpu-range "$CPU_RANGE" --iters 1 --device "$DEVICE" --out "$OUTDIR/codec-targz.json"
   run_one codec-video bash "$ROOT/run.sh" run --scene codec --codec video --video-seconds 2 \
-    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-video.json"
+    --cpu-range "$CPU_RANGE" --iters 1 --device "$DEVICE" --out "$OUTDIR/codec-video.json"
 
   # real top-20 ops and graph blocks
   run_one torch-ops bash "$ROOT/run.sh" run --scene torch-ops --backend "$PY_BACKEND" \
-    --cpu-range "$CPU_RANGE" --iters "$TORCH_ITERS" --out "$OUTDIR/torch-ops.json"
+    --cpu-range "$CPU_RANGE" --iters "$TORCH_ITERS" --device "$DEVICE" --out "$OUTDIR/torch-ops.json"
   local blk
   for blk in $GRAPH_BLOCKS; do
     run_one "graph-$blk" bash "$ROOT/run.sh" run --scene graph-layers --backend "$PY_BACKEND" \
       --graph-block "$blk" --batch-size 1 --seq-len 512 --dim 1024 --heads 8 \
-      --iters "$TORCH_ITERS" --cpu-range "$CPU_RANGE" --out "$OUTDIR/graph-$blk.json"
+      --iters "$TORCH_ITERS" --cpu-range "$CPU_RANGE" --device "$DEVICE" --out "$OUTDIR/graph-$blk.json"
   done
 
   # pinned and full pipeline
   run_one pinned bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pinned \
-    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --out "$OUTDIR/pinned.json"
+    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --device "$DEVICE" --out "$OUTDIR/pinned.json"
   run_one pinned-pageable bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pageable \
-    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --out "$OUTDIR/pinned-pageable.json"
+    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --device "$DEVICE" --out "$OUTDIR/pinned-pageable.json"
   run_one pipeline bash "$ROOT/run.sh" run --scene pipeline --backend "$PY_BACKEND" \
-    --cpu-range "$CPU_RANGE" --op add --size 32M --out "$OUTDIR/pipeline-add.json"
+    --cpu-range "$CPU_RANGE" --op add --size 32M --device "$DEVICE" --out "$OUTDIR/pipeline-add.json"
 
   local SKIPPED=0
   if command -v python3 >/dev/null 2>&1; then

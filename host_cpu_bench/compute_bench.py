@@ -962,23 +962,78 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
             label = spec.get("label", "default")
             try:
                 fn, bytes_in = build(op, spec)
-                out = fn()
+                for _ in range(3):
+                    out = fn()
                 sync()
+
+                def make_event():
+                    if device.type == "cuda":
+                        return torch.cuda.Event(enable_timing=True)
+                    if device.type == "npu" and hasattr(torch.npu, "Event"):
+                        return torch.npu.Event(enable_timing=True)
+                    return None
+
+                # single-step breakdown: dispatch, device span, sync wait, e2e
+                sync()
+                ev0, ev1 = make_event(), make_event()
+                if ev0 is not None:
+                    # first Event record on NPU/PPU can initialize the timing
+                    # backend; keep it out of the measured sample.
+                    ev0.record()
+                    ev1.record()
+                    sync()
+                    ev0.elapsed_time(ev1)
+                if ev0 is not None:
+                    ev0.record()
+                t_dispatch = time.perf_counter()
+                out = fn()
+                host_us = (time.perf_counter() - t_dispatch) * 1e6
+                if ev1 is not None:
+                    ev1.record()
+                t_sync = time.perf_counter()
+                sync()
+                sync_us = (time.perf_counter() - t_sync) * 1e6
+                e2e_us = host_us + sync_us
+                device_span_us = None
+                if ev0 is not None and ev1 is not None:
+                    device_span_us = ev0.elapsed_time(ev1) * 1000.0
+
                 before = cpu_times()
+                ev_loop0, ev_loop1 = make_event(), make_event()
+                if ev_loop0 is not None:
+                    ev_loop0.record()
                 t0 = time.perf_counter()
                 for _ in range(iters):
                     out = fn()
+                dispatch_total_us = (time.perf_counter() - t0) * 1e6
+                if ev_loop1 is not None:
+                    ev_loop1.record()
+                t_after_dispatch = time.perf_counter()
                 sync()
                 seconds = time.perf_counter() - t0
+                sync_total_us = (time.perf_counter() - t_after_dispatch) * 1e6
                 after = cpu_times()
+                device_loop_us = None
+                if ev_loop0 is not None and ev_loop1 is not None:
+                    device_loop_us = ev_loop0.elapsed_time(ev_loop1) * 1000.0
                 checksum = int(float(out.reshape(-1)[0].item()) * 1e6)
-                data["runs"].append(make_run(
+                rec = make_run(
                     "torch-ops", f"{op}:{label}", seconds, bytes_in * iters, iters,
                     "ops", checksum, cpus, kind="torch", backend=backend,
                     op_name=op, dtype=args.dtype,
                     extra={"cpu_util": round(cpu_util(before, after), 3),
-                           "device": backend, "shape": label},
-                ))
+                           "device": backend, "shape": label,
+                           "host_dispatch_us": round(host_us, 3),
+                           "device_span_us": None if device_span_us is None else round(device_span_us, 3),
+                           "sync_us": round(sync_us, 3),
+                           "e2e_us": round(e2e_us, 3),
+                           "host_dispatch_total_us": round(dispatch_total_us, 3),
+                           "device_loop_span_us": None if device_loop_us is None else round(device_loop_us, 3),
+                           "sync_total_us": round(sync_total_us, 3),
+                           "e2e_total_us": round(seconds * 1e6, 3)},
+                )
+                rec["iters"] = iters
+                data["runs"].append(rec)
             except Exception as e:
                 data["runs"].append(skip_run("torch-ops", f"{op}:{label} failed: {e}", cpus, f"{op}:{label}"))
     return data
