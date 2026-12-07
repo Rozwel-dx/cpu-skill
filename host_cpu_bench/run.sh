@@ -459,6 +459,7 @@ EOF
     GRAPH_BLOCKS="mlp"
   fi
 
+  local CPU_START="${CPU_RANGE%%-*}"
   local FAIL=0 N=0
   run_one() {
     local name="$1"; shift
@@ -476,9 +477,9 @@ EOF
   echo "cpu_range=$CPU_RANGE agent_range=$AGENT_RANGE link_range=$LINK_RANGE iters=$ITERS quick=$QUICK"
 
   # CPU scenes with no replaced equivalent
-  run_one dataloader bash "$ROOT/run.sh" run --scene dataloader --backend cpu --cpu 0 --iters "$ITERS" --out "$OUTDIR/dataloader.json"
-  run_one preprocess bash "$ROOT/run.sh" run --scene preprocess --backend cpu --cpu 0 --iters "$ITERS" --out "$OUTDIR/preprocess.json"
-  run_one tokenize bash "$ROOT/run.sh" run --scene tokenize --backend cpu --cpu 0 --iters "$ITERS" --out "$OUTDIR/tokenize.json"
+  run_one dataloader bash "$ROOT/run.sh" run --scene dataloader --backend cpu --cpu "$CPU_START" --iters "$ITERS" --out "$OUTDIR/dataloader.json"
+  run_one preprocess bash "$ROOT/run.sh" run --scene preprocess --backend cpu --cpu "$CPU_START" --iters "$ITERS" --out "$OUTDIR/preprocess.json"
+  run_one tokenize bash "$ROOT/run.sh" run --scene tokenize --backend cpu --cpu "$CPU_START" --iters "$ITERS" --out "$OUTDIR/tokenize.json"
   run_one agent bash "$ROOT/run.sh" run --scene agent --backend cpu --cpu-range "$AGENT_RANGE" --iters "$ITERS" --out "$OUTDIR/agent.json"
 
   # multi-size link (replaces single-size h2d/d2h)
@@ -517,13 +518,28 @@ EOF
 
   # pinned and full pipeline
   run_one pinned bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pinned \
-    --sizes "$SIZES" --out "$OUTDIR/pinned.json"
+    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --out "$OUTDIR/pinned.json"
   run_one pinned-pageable bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pageable \
-    --sizes "$SIZES" --out "$OUTDIR/pinned-pageable.json"
+    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --out "$OUTDIR/pinned-pageable.json"
   run_one pipeline bash "$ROOT/run.sh" run --scene pipeline --backend "$PY_BACKEND" \
-    --op add --size 32M --out "$OUTDIR/pipeline-add.json"
+    --cpu-range "$CPU_RANGE" --op add --size 32M --out "$OUTDIR/pipeline-add.json"
 
-  echo "=== all-v2 done: $((N - FAIL)) OK, $FAIL FAILED; output=$OUTDIR"
+  local SKIPPED=0
+  if command -v python3 >/dev/null 2>&1; then
+    SKIPPED=$(python3 - "$OUTDIR" <<'PY'
+import glob, json, os, sys
+n = 0
+for f in glob.glob(os.path.join(sys.argv[1], "*.json")):
+    try:
+        d = json.load(open(f, encoding="utf-8"))
+    except Exception:
+        continue
+    n += sum(1 for r in d.get("runs", []) if r.get("skipped"))
+print(n)
+PY
+)
+  fi
+  echo "=== all-v2 done: $((N - FAIL)) scene commands OK, $FAIL FAILED, $SKIPPED skipped runs; output=$OUTDIR"
   [[ "$FAIL" == 0 ]]
 }
 

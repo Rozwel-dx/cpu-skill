@@ -86,7 +86,7 @@ def main() -> int:
             tmp = Path(td) / "one.json"
             cmd = [
                 str(HERE / "host-cpu-bench"), "--scene", args.scene,
-                "--backend", args.backend, "--cpu", str(args.cpu),
+                "--backend", args.backend, "--cpu", "-1",
                 "--n", "1", "--c", "1", "--h", "1", "--w", str(words),
                 "--iters", str(iters), "--warmup", "1",
                 "--label", args.label, "--out", str(tmp),
@@ -108,6 +108,8 @@ def main() -> int:
                 r["size_bytes"] = nbytes
                 r["direction"] = args.scene
                 r["sizes_arg"] = args.sizes
+                r["cpu_range"] = args.cpu_range
+                r["cpu_count"] = len(cpus) if args.cpu_range else 1
                 runs.append(r)
     if merged is None:
         print("no link sizes completed", file=sys.stderr)
