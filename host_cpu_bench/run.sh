@@ -154,7 +154,7 @@ EOF
 }
 
 cmd_run() {
-  local SCENE="dataloader" BACKEND="cpu" CPU="0" ITERS="20" WARMUP="1"
+  local SCENE="dataloader" BACKEND="cpu" CPU="0" ITERS="20" WARMUP="1" DEVICE="-1"
   local N=8 C=64 H=128 W=128 MARCH=""
   local CPU_RANGE="" CODEC="base64" CSIZE="64M" COPS="" GRAPH_BLOCK="transformer" DTYPE="float32"
   local VIDEO_SIZE="1280x720" VIDEO_SECONDS="2"
@@ -257,6 +257,7 @@ cmd_run() {
       fi
       local P_ARGS=(--scene "$SCENE" --iters "$ITERS" --cpu-range "$CPU_RANGE"
                     --label "$LABEL" --backend "$BACKEND" --dtype "$DTYPE")
+      [[ "$DEVICE" != "-1" ]] && P_ARGS+=(--device "$DEVICE")
       [[ -n "$OUT" ]] && P_ARGS+=(--out "$OUT")
       [[ -n "$CODEC" ]] && P_ARGS+=(--codec "$CODEC")
       [[ -n "$CSIZE" ]] && P_ARGS+=(--size "$CSIZE")

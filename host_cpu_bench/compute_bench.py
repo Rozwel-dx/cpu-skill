@@ -511,6 +511,35 @@ def codec_scene(args, cpus: list[int]) -> dict:
     return data
 
 
+
+def make_torch_device(torch, backend: str, index: int = -1):
+    if index >= 0 and backend != "cpu":
+        return torch.device(f"{backend}:{index}")
+    return torch.device(backend)
+
+
+def resolve_torch_backend(torch, requested: str) -> str:
+    """PPU's torch build exposes the device through the CUDA compatibility
+    layer (torch.cuda.is_available() == True), not through torch.ppu.
+    Map ppu/privateuseone to cuda when that is how the build is wired."""
+    if requested in ("ppu", "privateuseone"):
+        if hasattr(torch, "ppu"):
+            return "ppu"
+        try:
+            if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+                log(f"torch backend {requested} -> cuda (PPU CUDA-compatible build)")
+                return "cuda"
+        except Exception:
+            pass
+        try:
+            name = torch._C._get_privateuse1_backend_name()
+            if name:
+                return name
+        except Exception:
+            pass
+    return requested
+
+
 # ---------------------------------------------------------------------------
 # pinned host memory (torch allocator, NPU/CUDA/PPU backend)
 # ---------------------------------------------------------------------------
@@ -522,9 +551,9 @@ def pinned_scene(args, cpus: list[int]) -> dict:
     except Exception as e:
         data["runs"].append(skip_run("pinned", f"torch unavailable: {e}; install torch first", cpus, "pinned"))
         return data
-    backend = args.backend or "npu"
+    backend = resolve_torch_backend(torch, args.backend or "npu")
     try:
-        device = torch.device(backend)
+        device = make_torch_device(torch, backend, args.device)
         if device.type == "cpu":
             raise RuntimeError("pinned copy needs a non-cpu device")
     except Exception as e:
@@ -611,9 +640,9 @@ def pipeline_scene(args, cpus: list[int]) -> dict:
     except Exception as e:
         data["runs"].append(skip_run("pipeline", f"torch unavailable: {e}; install torch first", cpus, args.op))
         return data
-    backend = args.backend or "npu"
+    backend = resolve_torch_backend(torch, args.backend or "npu")
     try:
-        device = torch.device(backend)
+        device = make_torch_device(torch, backend, args.device)
         if device.type == "cpu":
             raise RuntimeError("pipeline needs a non-cpu device")
     except Exception as e:
@@ -817,9 +846,9 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                                      f"torch unavailable: {e}; install torch first", cpus))
         return data
 
-    backend = args.backend or "cpu"
+    backend = resolve_torch_backend(torch, args.backend or "cpu")
     try:
-        device = torch.device(backend)
+        device = make_torch_device(torch, backend, args.device)
         if device.type == "cpu":
             torch.set_num_threads(max(1, len(cpus)))
     except Exception as e:
@@ -996,6 +1025,7 @@ def main(argv=None) -> int:
     p.add_argument("--mode", default="both")
     p.add_argument("--host-mem", choices=["pinned", "pageable"], default="pinned")
     p.add_argument("--op", default="add")
+    p.add_argument("--device", type=int, default=-1)
     p.add_argument("--ops", default="")
     p.add_argument("--matrix", type=int, default=1024)
     p.add_argument("--elements", type=int, default=8 * 1024 * 1024)
