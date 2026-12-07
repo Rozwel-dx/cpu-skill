@@ -72,13 +72,13 @@ GPU：`nvidia-smi`。NPU：`npu-smi`。PPU：`ppu-smi`。
 | 参数 | 默认 | 含义 |
 |---|---|---|
 | `--scene NAME` | 必填 | 场景名，或 `all`（步骤 2–5：dataloader / h2d / d2h / preprocess / launch / operator / dispatch / tokenize / agent。`speccpu` 暂不纳入，需单独 `--scene speccpu`） |
-| `--spec-size` | `train` | SPEC 工作量：`test` / `train` / `ref`。`train` 能出分（默认）；`test` 只验证能跑、不给分；`ref` 是官方发表分（耗时数小时） |
+| `--spec-size` | `train` | SPEC 工作量：`test` / `train` / `ref`。`train` 用 `reportable=0`，只出 train-size 分数、不会自动追加 test/ref；`test` 只验证能跑、不给分；`ref` 是 `reportable=1` 的官方发表分（耗时数小时） |
 | `--spec-suite` | `intspeed` | `intspeed`（单核，默认）/ `fpspeed` / `intrate` / `fprate` |
 | `--spec-root` | 自动 | 已安装的 SPEC 工作目录（含 `bin/runcpu` 和 `shrc`）。也可用环境变量 `SPEC_CPU2017_ROOT` / `SPEC`。没找到时跳过；显式给错则退出 2 |
 | `--spec-iters` | `3` | runcpu 迭代次数；SPEC 需要 ≥3 次才算出比值 |
 | `--spec-copies` | `1` | 仅 `*rate` 套件使用的 copies 数；`*speed` 会忽略 |
 | `--spec-timeout` | 按 size | runcpu 超时秒数：`test` 1800 / `train` 7200 / `ref` 21600；也可用 `SPEC_TIMEOUT` |
-| `--spec-no-build` | 关 | 给 runcpu 加 `--nobuild`，复用已编译 binary、跳过编译；首次运行或 binary 不存在时会失败/无结果 |
+| `--spec-no-build` | 关 | 给 runcpu 加 `--nobuild`，复用已编译 binary、跳过编译；`train`/`test` 可用；`ref` 是 reportable run，`nobuild` 会被 SPEC 记成 build error，不能这么跑 |
 | `--cpu N` | `0` | 绑定逻辑 CPU；`-1` 不绑。请绑空闲物理核，避开 SMT 兄弟核上的其它进程。**`agent` 场景里 `--cpu` 是 worker 线程的起始核，`run.sh` 会绑 `cpu..cpu+n-1` 整个区间** |
 | `--iters N` | `20` | **一次计时里内核循环轮数**，不是整次压测重复几遍。加大只会拉长这一次测量 |
 | `--warmup N` | `1` | 计时前先跑 N 轮，不计入 JSON |
@@ -126,7 +126,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 执行等价于 `cd $SPEC && source ./shrc && runcpu --config=host_cpu_bench.cfg --action=run --tune=base --size=<size> --iterations=<iters> [--copies=N（仅 *rate）] <suite>`；脚本会从 `config/` 里的 `Example-gcc-linux-<arch>.cfg` 生成一份 `host_cpu_bench.cfg`（`reportable=1`、`ignore_errors=0`、`mean_anyway=0`，并给 `EXTRA_COPTIMIZE` 加 `-fcommon`）。
 
-默认 `--spec-size train`、`--spec-iters 3`：**SPEC 需要 ≥3 次迭代、非 test 工作量才会算出比值**。`test` 只做“能编译、能跑完”的验证，**永远不产出分数**（成功时 `skipped=1 reason=...`，退出 0；失败退出 1）。正式发表分用 `--spec-size ref`（整套 intspeed 往往数小时，默认超时 6h，可用 `--spec-timeout` 或 `SPEC_TIMEOUT` 调整）。
+默认 `--spec-size train`、`--spec-iters 3`：**SPEC 需要 ≥3 次迭代、非 test 工作量才会算出比值**。`test` 只做“能编译、能跑完”的验证，**永远不产出分数**（成功时 `skipped=1 reason=...`，退出 0；失败退出 1）。`train` 使用 `reportable=0`，**不会自动追加 test 和 refspeed(ref) run**，所以不会因为 ref 段把 7200s 超时耗尽；但 train 分数只适合和同口径 train 比，不是 SPEC 官方发表分。正式发表分用 `--spec-size ref`（`reportable=1`，整套 intspeed 往往数小时，默认超时 6h，可用 `--spec-timeout` 或 `SPEC_TIMEOUT` 调整）。
 
 `--spec-timeout` 是**整次 `runcpu`** 的墙钟（含编译，除非 `--spec-no-build`），不是单 benchmark。超时仍会写 JSON，但 `skipped=1`、`spec_score=null`；报告会带 `spec_progress`（最后 phase/benchmark/iteration、started/completed，以及分阶段 `train=11/11 refspeed=11/19`）、`runcpu_seconds`、`spec_runcpu_rc`、`spec_cmd` 和 `spec_runcpu_log`，用于判断卡在哪一步。超时的分数不可用，`compare` 会忽略该 run；`--allow-skip` 只改退出码，不会把超时变成有效成绩。`train` 的 7200s 对 10 个 benchmark × 3 次迭代 + 编译可能偏紧，建议显式放宽或先 build 后加 `--spec-no-build`。
 

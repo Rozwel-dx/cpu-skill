@@ -14,6 +14,8 @@ cd host_cpu_bench
 # STEP 1 (SPEC CPU 2017): only if the host already has it. Ask the user for the
 # SPEC workdir (contains bin/runcpu + shrc), then run. Skip when absent.
 ./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --label w24 --out w24-spec.json
+# train uses reportable=0 (no auto test/ref); ref is the official reportable run.
+# --spec-no-build only works reliably for train/test, not reportable ref.
 
 ./run.sh report w24.json
 ./run.sh compare w24.json other.json

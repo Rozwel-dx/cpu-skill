@@ -490,6 +490,11 @@ def compare(reports: list[dict]) -> dict:
                 "checksum": run.get("checksum"),
                 "spec_score": run.get("spec_score"),
                 "spec_metric": run.get("spec_metric"),
+                "spec_reportable": (
+                    run.get("spec_reportable")
+                    if run.get("spec_reportable") is not None
+                    else run.get("spec_size") == "ref"
+                ),
                 "spec_benchmarks": len(run.get("benchmarks") or []),
                 "spec_progress": run.get("spec_progress"),
                 "runcpu_seconds": run.get("runcpu_seconds"),
@@ -817,14 +822,15 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                 tag += f" host_mem={cpu['host_mem']}"
             if sc.get("kind") == "spec":
                 spec_s = cpu.get("spec_score")
+                spec_tag = "" if cpu.get("spec_reportable") else "  reportable=False(train)"
                 if mode == "compare":
                     print(
                         f"  {cpu['label']}: points={cpu['points']}  "
-                        f"spec_score={spec_s} seconds={cpu['seconds']}"
+                        f"spec_score={spec_s} seconds={cpu['seconds']}{spec_tag}"
                     )
                 else:
                     print(
-                        f"  {cpu['label']}: spec_score={spec_s} seconds={cpu['seconds']}"
+                        f"  {cpu['label']}: spec_score={spec_s} seconds={cpu['seconds']}{spec_tag}"
                     )
             elif mode == "compare":
                 print(

@@ -161,7 +161,7 @@ def _add_fcommon(text: str) -> str:
     return new
 
 
-def prepare_config(root: Path) -> str:
+def prepare_config(root: Path, size: str = "train") -> str:
     cfgdir = root / "config"
     example = cfgdir / example_config_name()
     if not example.is_file():
@@ -189,10 +189,14 @@ def prepare_config(root: Path) -> str:
 
     # Strict on purpose: a partial/invalid run must not produce a comparable
     # score. Deps are prechecked and a failure is reported as skipped.
+    # Only ref is a SPEC-reportable run. For train/test, reportable=1 makes
+    # runcpu silently append a 'test' and a 'refspeed (ref)' run, which can
+    # consume the whole timeout and is not what the user asked to measure.
+    reportable = 1 if size == "ref" else 0
     extra = f"""
 # host_cpu_bench overrides
 default:
-   reportable      = 1
+   reportable      = {reportable}
    mean_anyway     = 0
    ignore_errors   = 0
    output_format   = text,csv
@@ -322,7 +326,21 @@ def validate_run(parsed: dict, suite: str, size: str) -> str:
     if size == "test":
         return ""
     if parsed.get("invalid"):
-        return f"invalid run: {parsed['invalid']}"
+        # A non-reportable train run can still print INVALID RUN because SPEC
+        # wants a test/ref run for reportability. Ignore only those reasons;
+        # real errors still make the run non-comparable.
+        reasons = [x.strip().lower() for x in parsed["invalid"].split(";") if x.strip()]
+        benign = (
+            size == "train"
+            and not parsed.get("reportable")
+            and reasons
+            and all(
+                any(k in r for k in ("reportable", "test run", "refspeed", "ref run", "run list"))
+                for r in reasons
+            )
+        )
+        if not benign:
+            return f"invalid run: {parsed['invalid']}"
     bad = [b["name"] for b in benches if not b.get("ratio") or b["ratio"] <= 0]
     if bad:
         return "no valid ratio for " + ", ".join(bad[:5])
@@ -410,7 +428,7 @@ def run_runcpu(
     timeout: int,
     no_build: bool = False,
 ) -> dict:
-    cfg = prepare_config(root)
+    cfg = prepare_config(root, size)
     shrc = root / "shrc"
     if not shrc.is_file():
         raise FileNotFoundError(f"no shrc under {root}")
@@ -505,9 +523,11 @@ def run_runcpu(
         "spec_metric": None,
         "result_txt": "",
         "invalid": "",
+        "reportable": size == "ref",
     }
     if txt:
         parsed = parse_result_txt(txt, suite)
+    parsed["reportable"] = size == "ref"
     # Benchmark run time only: excludes compilation and harness overhead.
     parsed["seconds"] = sum(float(b.get("seconds") or 0) for b in parsed["benchmarks"])
     parsed["runcpu_seconds"] = elapsed
@@ -583,6 +603,7 @@ def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
         "spec_result": None if not parsed else parsed.get("result_txt"),
         "spec_runcpu_rc": None if not parsed else parsed.get("runcpu_rc"),
         "spec_progress": None if not parsed else parsed.get("progress"),
+        "spec_reportable": bool(parsed and parsed.get("reportable")),
         "spec_cmd": None if not parsed else parsed.get("cmd"),
         "spec_runcpu_log": None if not parsed else parsed.get("runcpu_log"),
         "spec_timed_out": bool(parsed and parsed.get("timed_out")),
@@ -746,7 +767,8 @@ def main() -> int:
     p.add_argument("--fail-if-busy", action="store_true",
                    help="exit 3 without running if the idle check warns")
     p.add_argument("--no-build", action="store_true",
-                   help="pass --nobuild to runcpu: reuse already-built binaries (skip compile)")
+                   help="pass --nobuild to runcpu: reuse built binaries; "
+                        "works for train/test, reportable ref may reject nobuild")
     p.add_argument("--merge", nargs=2, metavar=("SPEC_JSON", "BENCH_JSON"))
     p.add_argument("--merge-out", type=Path, default=None)
     args = p.parse_args()
@@ -814,6 +836,12 @@ def main() -> int:
         return 0 if args.allow_skip else 6
 
     timeout = resolve_timeout(args)
+    if args.size == "train":
+        log("[info] train uses reportable=0: it will not auto-add test/ref runs; "
+            "the score is train-size, not a SPEC-official ref score")
+    if args.size == "ref" and args.no_build:
+        log("[warn] --no-build with a reportable ref run may be rejected by runcpu; "
+            "build normally for ref")
     if args.iters < 3 and args.size != "test":
         log(f"[warn] --iters={args.iters}: SPEC needs >=3 iterations for a reportable "
             "score; this run will likely be marked invalid")
