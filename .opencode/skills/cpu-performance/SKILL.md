@@ -11,6 +11,14 @@ cd host_cpu_bench
 ./run.sh run --scene agent --cpu 0 --n 32 --iters 20 --label w24 --out w24-agent.json
 ./run.sh torch --label w24 --out w24-torch.json      # real torch eager overhead (optional)
 
+# v2 CPU scenes (dependency check first):
+./run.sh deps
+./run.sh run --scene numpy-compute --cpu-range 64-95 --ops matmul,add,sum --out np.json
+./run.sh run --scene codec --codec base64 --size 64M --cpu-range 64-67 --out c.json
+./run.sh run --scene torch-ops --cpu-range 64-95 --out ops.json
+./run.sh run --scene graph-layers --graph-block transformer --cpu-range 64-95 --out g.json
+./run.sh run --scene agent --cpu-range 64-95 --out agent.json
+
 # STEP 1 (SPEC CPU 2017): only if the host already has it. Ask the user for the
 # SPEC workdir (contains bin/runcpu + shrc), then run. Skip when absent.
 ./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --label w24 --out w24-spec.json

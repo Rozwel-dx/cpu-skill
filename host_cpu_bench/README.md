@@ -455,3 +455,33 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 | 任意后端 | 如果不想在树内接 kernel：提供一个实现 `hb_add_setup`/`hb_add_enqueue`/`hb_add_sync` 的小 `.so`（见 §2.12 A） | 用同一套 host 侧结构在所有后端跑真 Add；PPU 推荐这条 |
 
 补齐方式：把上表右列对应的 SDK 头文件/符号表/内核文件给到仓库维护者，或在目标机上直接编译 `device.h` 里的 provider 接口。
+
+
+---
+
+## 7. v2 CPU 场景（numpy / codec / torch / graph）
+
+新场景不依赖 C 二进制，由 `compute_bench.py` 执行；先检查依赖：
+
+```bash
+./run.sh deps
+```
+
+缺少 `numpy` / `torch` / `ffmpeg` 时只提示安装，不自动安装。
+
+| 场景 | 命令示例 | 说明 |
+|---|---|---|
+| numpy-compute | `./run.sh run --scene numpy-compute --cpu-range 64-95 --ops matmul,add,sum --iters 3 --out np.json` | NumPy 纯计算；缺 numpy 则 skip |
+| codec | `./run.sh run --scene codec --codec base64 --size 64M --cpu-range 64-67 --out c.json` | base64/gzip/zstd/tar.gz/tar.zst 已接；video 预留（需 ffmpeg + 输入样本） |
+| torch-ops | `./run.sh run --scene torch-ops --cpu-range 64-95 --out ops.json` | top20 算子；需要 torch 后端 |
+| graph-layers | `./run.sh run --scene graph-layers --graph-block transformer --cpu-range 64-95 --out g.json` | 骨架已留；torch graph 后端待联调，当前会 skip |
+
+`--cpu-range` 是显式闭区间，例如 `64-95`；新场景不再使用 `--cores 0/1`。`agent` 也直接用：
+
+```bash
+./run.sh run --scene agent --cpu-range 64-95 --iters 20 --out agent.json
+```
+
+worker 数 = 范围大小；旧 `--cpu` 只保留给 legacy C 场景。
+
+`h2d`/`d2h` 多 size、`pinned`、`pipeline` 的 v2 设备侧场景尚未接入；当前先保留旧接口，等设备可用后再加。`torch-ops` 已接 CPU top20；`graph-layers`/`video` 为下一阶段。

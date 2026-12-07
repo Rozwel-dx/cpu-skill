@@ -90,6 +90,7 @@ usage: ./run.sh <command> [args]
 Commands:
   run            编译 + 绑核 + 压测，可选落盘 JSON (--out)
   torch          真实 torch eager 小算子/拷贝开销（CPU + 设备若在）
+  deps           检查 numpy/torch/ffmpeg/zstd/gzip/tar 依赖
   report FILE    解读一份 JSON（不打相对分）
   compare A B..  两份及以上 JSON 对比打分 + 点评
   glossary       指标含义（初次使用）
@@ -97,8 +98,9 @@ Commands:
   help           本帮助
 
 Scenes (--scene):
-  speccpu | dataloader | h2d | d2h | preprocess | launch | graph | operator | dispatch | tokenize | agent | all
-  （all = 步骤 2-5 的 10 个 C 场景；speccpu 需单独 --scene speccpu）
+  speccpu | dataloader | h2d | d2h | preprocess | launch | graph | operator | dispatch | tokenize | agent
+  numpy-compute | codec | torch-ops | graph-layers | all
+  （all = 步骤 2-5 的 10 个 C 场景；新 CPU 场景单独指定 --scene）
 
 run 通用参数:
   --scene NAME     场景名或 all
@@ -108,6 +110,12 @@ run 通用参数:
   --cpu N          绑这个逻辑核 (默认 0；-1 不绑；agent 里是 worker 起始核)
   --iters N        计时内迭代次数 (默认 20)
   --warmup N       计时前预热轮数 (默认 1)
+  --cpu-range A-B  新 CPU 场景显式使用的 CPU 区间（闭区间，例如 64-95）
+  --codec NAME     codec 场景：base64 | gzip | zstd | tar.gz | tar.zst | video
+  --size SIZE      codec 数据量（默认 64M；支持 K/M/G）
+  --ops LIST       numpy-compute / torch-ops 的算子列表
+  --graph-block B  graph-layers：transformer | cnn | mlp | attention
+  --dtype D        float32 | float64
   --n --c --h --w  形状 (默认 8 64 128 128；各场景含义见 README)
   --native         用 -march=native 编译，并把该事实写进 JSON (对比双方要同开同关)
   --allow-copy-fallback  没有真 Add kernel 时允许 launch/operator 用 D2D 拷贝代替
@@ -142,6 +150,7 @@ EOF
 cmd_run() {
   local SCENE="dataloader" BACKEND="cpu" CPU="0" ITERS="20" WARMUP="1"
   local N=8 C=64 H=128 W=128 MARCH=""
+  local CPU_RANGE="" CODEC="base64" CSIZE="64M" COPS="" GRAPH_BLOCK="transformer" DTYPE="float32"
   local OUT="" LABEL=""
   local BUSY_PCT="" FAIL_IF_BUSY=0
   local SPEC_SIZE="train" SPEC_SUITE="intspeed" SPEC_ROOT=""
@@ -152,6 +161,12 @@ cmd_run() {
       --scene) SCENE="$2"; shift 2;;
       --backend) BACKEND="$2"; shift 2;;
       --cpu) CPU="$2"; shift 2;;
+      --cpu-range) CPU_RANGE="$2"; shift 2;;
+      --codec) CODEC="$2"; shift 2;;
+      --size) CSIZE="$2"; shift 2;;
+      --ops) COPS="$2"; shift 2;;
+      --graph-block) GRAPH_BLOCK="$2"; shift 2;;
+      --dtype) DTYPE="$2"; shift 2;;
       --iters) ITERS="$2"; shift 2;;
       --warmup) WARMUP="$2"; shift 2;;
       --n) N="$2"; shift 2;;
@@ -180,6 +195,41 @@ cmd_run() {
       *) EXTRA+=("$1"); shift;;
     esac
   done
+
+  # agent uses the explicit range as its worker set; other C scenes keep the
+  # legacy single --cpu. New Python scenes consume --cpu-range directly.
+  if [[ -n "$CPU_RANGE" && "$SCENE" == "agent" ]]; then
+    if [[ "$CPU_RANGE" == *","* || "$CPU_RANGE" != *-* ]]; then
+      echo "error: --scene agent needs a contiguous --cpu-range START-END" >&2
+      exit 2
+    fi
+    local R_LO="${CPU_RANGE%-*}" R_HI="${CPU_RANGE#*-}"
+    CPU="$R_LO"
+    N=$((R_HI - R_LO + 1))
+  fi
+
+  case "$SCENE" in
+    numpy-compute|codec|torch-ops|graph-layers)
+      if [[ -z "$CPU_RANGE" ]]; then
+        if [[ "$CPU" != -1 ]]; then
+          CPU_RANGE="$CPU-$CPU"
+        else
+          echo "error: --scene $SCENE needs --cpu-range START-END" >&2
+          exit 2
+        fi
+      fi
+      local P_ARGS=(--scene "$SCENE" --iters "$ITERS" --cpu-range "$CPU_RANGE"
+                    --label "$LABEL" --backend "$BACKEND" --dtype "$DTYPE")
+      [[ -n "$OUT" ]] && P_ARGS+=(--out "$OUT")
+      [[ -n "$CODEC" ]] && P_ARGS+=(--codec "$CODEC")
+      [[ -n "$CSIZE" ]] && P_ARGS+=(--size "$CSIZE")
+      [[ -n "$COPS" ]] && P_ARGS+=(--ops "$COPS")
+      [[ -n "$GRAPH_BLOCK" ]] && P_ARGS+=(--graph-block "$GRAPH_BLOCK")
+      echo "cmd: python compute_bench.py ${P_ARGS[*]}"
+      py compute_bench.py "${P_ARGS[@]}"
+      exit $?
+      ;;
+  esac
 
   local want_spec=0 want_c=0
   case "$SCENE" in
@@ -316,6 +366,7 @@ fi
 case "$SUB" in
   run) cmd_run "$@";;
   torch) py torch_ops.py "$@";;
+  deps) py compute_bench.py --check-deps;;
   report) py compare.py report "$@";;
   compare) py compare.py compare "$@";;
   glossary) py compare.py glossary "$@";;

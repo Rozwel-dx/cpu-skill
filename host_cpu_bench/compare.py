@@ -182,6 +182,10 @@ def work_key(run: dict) -> tuple:
         run.get("scene"),
         run.get("spec_suite") or "",
         run.get("spec_size") or "",
+        run.get("variant") or "",
+        run.get("op_name") or "",
+        run.get("size_bytes") or 0,
+        run.get("codec") or "",
         run.get("n"),
         run.get("c"),
         run.get("h"),
@@ -401,7 +405,7 @@ def compare(reports: list[dict]) -> dict:
     overall_mt = {rep["label"]: [] for rep in reports}
 
     for key in keys:
-        scene, spec_suite, spec_size, n, c, h, w, iters = key
+        scene, spec_suite, spec_size, variant, op_name, size_bytes, codec, n, c, h, w, iters = key
         rows = []
         rates = []
         for rep in reports:
@@ -460,6 +464,8 @@ def compare(reports: list[dict]) -> dict:
             "work": {
                 "n": n, "c": c, "h": h, "w": w, "iters": iters,
                 "spec_suite": spec_suite, "spec_size": spec_size,
+                "variant": variant, "op_name": op_name,
+                "size_bytes": size_bytes, "codec": codec,
                 "backend": "+".join(backends) if backends else "",
             },
             "best_rate_mbs": best,
@@ -767,6 +773,12 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
         )
         if w.get("spec_suite"):
             hdr += f" suite={w['spec_suite']} size={w.get('spec_size') or '?'}"
+        if w.get("variant"):
+            hdr += f" variant={w['variant']}"
+        if w.get("op_name"):
+            hdr += f" op={w['op_name']}"
+        if w.get("size_bytes"):
+            hdr += f" bytes={w['size_bytes']}"
         if sc.get("methods"):
             hdr += " method=" + "+".join(sc["methods"])
         if sc.get("host_mems"):
