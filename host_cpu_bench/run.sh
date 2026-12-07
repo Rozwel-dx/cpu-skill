@@ -228,6 +228,7 @@ cmd_run() {
 
   if [[ -n "$SIZES" && ( "$SCENE" == "h2d" || "$SCENE" == "d2h" ) ]]; then
     source_cann
+    ensure_ppu_provider
     if [[ -z "$OUT" ]]; then
       echo "error: --scene $SCENE --sizes needs --out FILE" >&2
       exit 2
