@@ -388,6 +388,20 @@ def codec_base64(args, cpus: list[int], data: dict) -> None:
 def codec_archive(args, cpus: list[int], data: dict) -> None:
     size = parse_size(args.size)
     codec = args.codec
+    need = []
+    if codec in ("gzip", "tar.gz"):
+        need.append("gzip")
+    if codec in ("zstd", "tar.zst"):
+        need.append("zstd")
+    if codec.startswith("tar."):
+        need.append("tar")
+    missing = [x for x in need if not shutil.which(x)]
+    if missing:
+        data["runs"].append(skip_run(
+            "codec", f"{codec}: missing {', '.join(missing)}; install it or use another codec",
+            cpus, codec,
+        ))
+        return
     with tempfile.TemporaryDirectory(prefix="hcb-codec-") as td:
         src = Path(td) / "input.bin"
         with open(src, "wb") as f:
