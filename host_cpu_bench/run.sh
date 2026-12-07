@@ -38,7 +38,7 @@ source_cann() {
 }
 
 # Build the PPU Add provider on demand for launch/operator/graph. This keeps
-# the common case zero-setup: `./run.sh run --scene graph --backend ppu` just
+# the common case zero-setup: `bash "$ROOT/run.sh" run --scene graph --backend ppu` just
 # works when hgcc + the PPU SDK are present. Set HOST_CPU_BENCH_ADD_LIB to use
 # a prebuilt provider, or HOST_CPU_BENCH_NO_AUTO_PROVIDER=1 to opt out.
 ensure_ppu_provider() {
@@ -91,6 +91,7 @@ usage: ./run.sh <command> [args]
 
 Commands:
   run            编译 + 绑核 + 压测，可选落盘 JSON (--out)
+  all-v2         新场景一键全跑（不含 SPEC，不含被平替的旧 launch/dispatch/operator/graph-add）
   torch          真实 torch eager 小算子/拷贝开销（CPU + 设备若在）
   deps           检查 numpy/torch/ffmpeg/zstd/gzip/tar 依赖
   report FILE    解读一份 JSON（不打相对分）
@@ -143,9 +144,9 @@ SPEC CPU 2017 (步骤 1，仅 --scene speccpu 用):
 torch 参数:  --label NAME  --out FILE  --iters N
 
 Examples:
-  ./run.sh run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
-  ./run.sh run --scene dispatch --backend auto --cpu 0 --label w24 --out w24-dispatch.json
-  ./run.sh run --scene speccpu --spec-root /path/to/cpu2017 --spec-size test --label w24 --out w24-spec.json
+  bash "$ROOT/run.sh" run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
+  bash "$ROOT/run.sh" run --scene dispatch --backend auto --cpu 0 --label w24 --out w24-dispatch.json
+  bash "$ROOT/run.sh" run --scene speccpu --spec-root /path/to/cpu2017 --spec-size test --label w24 --out w24-spec.json
   ./run.sh torch --label w24 --out w24-torch.json
   ./run.sh report w24.json
   ./run.sh compare w24.json xeon.json
@@ -399,6 +400,133 @@ cmd_run() {
   exit "$SPEC_RC"
 }
 
+cmd_all_v2() {
+  local BACKEND="auto" CPU_RANGE="0-31" AGENT_RANGE="" LINK_RANGE="0-3"
+  local ITERS="20" OUTDIR="" DEVICE="-1" QUICK=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --backend) BACKEND="$2"; shift 2;;
+      --cpu-range) CPU_RANGE="$2"; shift 2;;
+      --agent-range) AGENT_RANGE="$2"; shift 2;;
+      --link-range) LINK_RANGE="$2"; shift 2;;
+      --iters) ITERS="$2"; shift 2;;
+      --outdir) OUTDIR="$2"; shift 2;;
+      --device) DEVICE="$2"; shift 2;;
+      --quick) QUICK=1; shift;;
+      -h|--help)
+        cat <<'EOF'
+all-v2: run the new scene set (no SPEC, no replaced legacy launch/dispatch/operator/graph-add/single-size h2d/d2h)
+
+  ./run.sh all-v2 --backend ascend --cpu-range 0-31 --agent-range 0-95 \
+      --link-range 0-3 --iters 20 --outdir bench-arm
+  ./run.sh all-v2 --backend ppu   --cpu-range 64-95 --agent-range 64-95 \
+      --link-range 64-67 --outdir bench-ppu
+
+Options: --backend auto|ascend|npu|ppu  --cpu-range  --agent-range  --link-range
+         --iters N  --outdir DIR  --device N  --quick
+EOF
+        exit 0;;
+      *) echo "unknown all-v2 option: $1" >&2; exit 2;;
+    esac
+  done
+  [[ -n "$AGENT_RANGE" ]] || AGENT_RANGE="$CPU_RANGE"
+  [[ -n "$OUTDIR" ]] || OUTDIR="bench-v2-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$OUTDIR"
+
+  local C_BACKEND="$BACKEND" PY_BACKEND="cpu"
+  if [[ "$BACKEND" == "auto" ]]; then
+    if command -v ppu-smi >/dev/null 2>&1; then
+      C_BACKEND="ppu"; PY_BACKEND="ppu"
+    elif command -v npu-smi >/dev/null 2>&1; then
+      C_BACKEND="ascend"; PY_BACKEND="npu"
+    else
+      C_BACKEND="auto"; PY_BACKEND="cpu"
+    fi
+  elif [[ "$BACKEND" == "ascend" || "$BACKEND" == "npu" ]]; then
+    C_BACKEND="ascend"; PY_BACKEND="npu"
+  elif [[ "$BACKEND" == "ppu" ]]; then
+    C_BACKEND="ppu"; PY_BACKEND="ppu"
+  else
+    C_BACKEND="$BACKEND"; PY_BACKEND="cpu"
+  fi
+
+  local SIZES="1K,32K,512K,32M,512M" CODEC_SIZE="128M"
+  local TORCH_ITERS="3" NUMPY_ITERS="3" NUMPY_MATRIX="2048" NUMPY_ELEMS="16777216"
+  local GRAPH_BLOCKS="transformer cnn mlp attention"
+  if [[ "$QUICK" == 1 ]]; then
+    SIZES="1K,32K,512K,32M"; CODEC_SIZE="16M"
+    TORCH_ITERS="1"; NUMPY_ITERS="1"; NUMPY_MATRIX="512"; NUMPY_ELEMS="1000000"
+    GRAPH_BLOCKS="mlp"
+  fi
+
+  local FAIL=0 N=0
+  run_one() {
+    local name="$1"; shift
+    N=$((N + 1))
+    echo "=== [$N] $name"
+    if "$@"; then
+      echo "=== [$N] $name OK"
+    else
+      echo "=== [$N] $name FAILED" >&2
+      FAIL=$((FAIL + 1))
+    fi
+  }
+
+  echo "all-v2 backend=$BACKEND C=$C_BACKEND py=$PY_BACKEND out=$OUTDIR"
+  echo "cpu_range=$CPU_RANGE agent_range=$AGENT_RANGE link_range=$LINK_RANGE iters=$ITERS quick=$QUICK"
+
+  # CPU scenes with no replaced equivalent
+  run_one dataloader bash "$ROOT/run.sh" run --scene dataloader --backend cpu --cpu 0 --iters "$ITERS" --out "$OUTDIR/dataloader.json"
+  run_one preprocess bash "$ROOT/run.sh" run --scene preprocess --backend cpu --cpu 0 --iters "$ITERS" --out "$OUTDIR/preprocess.json"
+  run_one tokenize bash "$ROOT/run.sh" run --scene tokenize --backend cpu --cpu 0 --iters "$ITERS" --out "$OUTDIR/tokenize.json"
+  run_one agent bash "$ROOT/run.sh" run --scene agent --backend cpu --cpu-range "$AGENT_RANGE" --iters "$ITERS" --out "$OUTDIR/agent.json"
+
+  # multi-size link (replaces single-size h2d/d2h)
+  local LINK_EXTRA=()
+  [[ "$DEVICE" != "-1" ]] && LINK_EXTRA+=(--device "$DEVICE")
+  run_one h2d-sizes bash "$ROOT/run.sh" run --scene h2d --backend "$C_BACKEND" --sizes "$SIZES" \
+    --cpu-range "$LINK_RANGE" "${LINK_EXTRA[@]}" --out "$OUTDIR/h2d-sizes.json"
+  run_one d2h-sizes bash "$ROOT/run.sh" run --scene d2h --backend "$C_BACKEND" --sizes "$SIZES" \
+    --cpu-range "$LINK_RANGE" "${LINK_EXTRA[@]}" --out "$OUTDIR/d2h-sizes.json"
+
+  # new CPU compute / codec
+  run_one numpy bash "$ROOT/run.sh" run --scene numpy-compute --cpu-range "$CPU_RANGE" \
+    --ops matmul,add,mul,exp,tanh,sum --matrix "$NUMPY_MATRIX" --elements "$NUMPY_ELEMS" \
+    --iters "$NUMPY_ITERS" --out "$OUTDIR/numpy.json"
+
+  run_one codec-base64 bash "$ROOT/run.sh" run --scene codec --codec base64 --size "$CODEC_SIZE" \
+    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-base64.json"
+  run_one codec-gzip bash "$ROOT/run.sh" run --scene codec --codec gzip --size "$CODEC_SIZE" \
+    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-gzip.json"
+  run_one codec-zstd bash "$ROOT/run.sh" run --scene codec --codec zstd --size "$CODEC_SIZE" \
+    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-zstd.json"
+  run_one codec-targz bash "$ROOT/run.sh" run --scene codec --codec tar.gz --size "$CODEC_SIZE" \
+    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-targz.json"
+  run_one codec-video bash "$ROOT/run.sh" run --scene codec --codec video --video-seconds 2 \
+    --cpu-range "$CPU_RANGE" --iters 1 --out "$OUTDIR/codec-video.json"
+
+  # real top-20 ops and graph blocks
+  run_one torch-ops bash "$ROOT/run.sh" run --scene torch-ops --backend "$PY_BACKEND" \
+    --cpu-range "$CPU_RANGE" --iters "$TORCH_ITERS" --out "$OUTDIR/torch-ops.json"
+  local blk
+  for blk in $GRAPH_BLOCKS; do
+    run_one "graph-$blk" bash "$ROOT/run.sh" run --scene graph-layers --backend "$PY_BACKEND" \
+      --graph-block "$blk" --batch-size 1 --seq-len 512 --dim 1024 --heads 8 \
+      --iters "$TORCH_ITERS" --cpu-range "$CPU_RANGE" --out "$OUTDIR/graph-$blk.json"
+  done
+
+  # pinned and full pipeline
+  run_one pinned bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pinned \
+    --sizes "$SIZES" --out "$OUTDIR/pinned.json"
+  run_one pinned-pageable bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pageable \
+    --sizes "$SIZES" --out "$OUTDIR/pinned-pageable.json"
+  run_one pipeline bash "$ROOT/run.sh" run --scene pipeline --backend "$PY_BACKEND" \
+    --op add --size 32M --out "$OUTDIR/pipeline-add.json"
+
+  echo "=== all-v2 done: $((N - FAIL)) OK, $FAIL FAILED; output=$OUTDIR"
+  [[ "$FAIL" == 0 ]]
+}
+
 SUB="${1:-help}"
 if [[ $# -gt 0 ]]; then
   shift
@@ -406,6 +534,7 @@ fi
 
 case "$SUB" in
   run) cmd_run "$@";;
+  all-v2) cmd_all_v2 "$@";;
   torch) py torch_ops.py "$@";;
   deps) source_cann; py compute_bench.py --check-deps;;
   report) py compare.py report "$@";;
@@ -415,7 +544,7 @@ case "$SUB" in
   help|-h|--help) usage;;
   *)
     echo "unknown command: $SUB" >&2
-    echo "hint: 压测请用  ./run.sh run --scene preprocess ..." >&2
+    echo "hint: 压测请用  bash "$ROOT/run.sh" run --scene preprocess ..." >&2
     usage >&2
     exit 2;;
 esac

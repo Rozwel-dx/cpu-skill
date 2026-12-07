@@ -479,6 +479,17 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 | pipeline | `./run.sh run --scene pipeline --backend npu --op add --size 32M --out p.json` | H2D → kernel → D2H 分阶段耗时 |
 | h2d/d2h | `./run.sh run --scene h2d --sizes 1K,32K,512K,32M,512M --out link.json` | 多数据量 Host↔Device 链路 |
 
+一键跑新场景（不含 SPEC；不再跑被平替的 single-size h2d/d2h、launch、dispatch、operator-add、graph-add）：
+
+```bash
+./run.sh all-v2 --backend ascend --cpu-range 0-31 --agent-range 0-95 \
+  --link-range 0-3 --iters 20 --outdir bench-arm
+./run.sh all-v2 --backend ppu --cpu-range 64-95 --agent-range 64-95 \
+  --link-range 64-67 --outdir bench-ppu
+# 先冒烟：
+./run.sh all-v2 --quick --backend ascend --cpu-range 0-31 --outdir bench-smoke
+```
+
 `--cpu-range` 是显式闭区间，例如 `64-95`；新场景不再使用 `--cores 0/1`。`agent` 也直接用：
 
 ```bash

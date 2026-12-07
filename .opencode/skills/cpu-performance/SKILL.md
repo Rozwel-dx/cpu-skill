@@ -21,6 +21,7 @@ cd host_cpu_bench
 ./run.sh run --scene pipeline --backend npu --op add --size 32M --out pipe.json
 ./run.sh run --scene h2d --sizes 1K,32K,512K,32M,512M --out link.json
 ./run.sh run --scene agent --cpu-range 64-95 --out agent.json
+./run.sh all-v2 --backend npu --cpu-range 64-95 --agent-range 64-95 --link-range 64-67 --outdir bench-v2
 
 # STEP 1 (SPEC CPU 2017): only if the host already has it. Ask the user for the
 # SPEC workdir (contains bin/runcpu + shrc), then run. Skip when absent.
