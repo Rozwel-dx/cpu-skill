@@ -798,8 +798,15 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
             fn(x)
         sync()
         if device.type == "cuda":
+            # CUDA graph capture requires a non-default capture stream on
+            # several vendor backends (including PPU's CUDA-compatible layer).
+            cap_stream = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(cap_stream):
+                for _ in range(3):
+                    fn(x)
+            torch.cuda.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
+            with torch.cuda.graph(g, stream=cap_stream):
                 out = fn(x)
         else:
             g = torch.npu.NPUGraph()
