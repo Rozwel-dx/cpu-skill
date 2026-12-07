@@ -16,7 +16,10 @@ cd host_cpu_bench
 ./run.sh run --scene numpy-compute --cpu-range 64-95 --ops matmul,add,sum --out np.json
 ./run.sh run --scene codec --codec base64 --size 64M --cpu-range 64-67 --out c.json
 ./run.sh run --scene torch-ops --cpu-range 64-95 --out ops.json
-./run.sh run --scene graph-layers --graph-block transformer --cpu-range 64-95 --out g.json
+./run.sh run --scene graph-layers --backend npu --graph-block transformer --cpu-range 64-95 --out g.json
+./run.sh run --scene pinned --backend npu --sizes 1K,32K,512K,32M,512M --out p.json
+./run.sh run --scene pipeline --backend npu --op add --size 32M --out pipe.json
+./run.sh run --scene h2d --sizes 1K,32K,512K,32M,512M --out link.json
 ./run.sh run --scene agent --cpu-range 64-95 --out agent.json
 
 # STEP 1 (SPEC CPU 2017): only if the host already has it. Ask the user for the

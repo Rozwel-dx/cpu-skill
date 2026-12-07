@@ -21,6 +21,8 @@ source_cann() {
     /usr/local/Ascend/cann-8.5.0/set_env.sh \
     /usr/local/Ascend/ascend-toolkit/set_env.sh \
     /usr/local/Ascend/ascend-toolkit/latest/set_env.sh \
+    /usr/local/Ascend/cann-*/set_env.sh \
+    /usr/local/Ascend/cann-*/aarch64-linux/bin/setenv.bash \
     /usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/bin/setenv.bash \
     /usr/local/Ascend/ascend-toolkit/latest/x86_64-linux/bin/setenv.bash \
     /usr/local/Ascend/ascend-toolkit/latest/bin/setenv.bash
@@ -99,7 +101,7 @@ Commands:
 
 Scenes (--scene):
   speccpu | dataloader | h2d | d2h | preprocess | launch | graph | operator | dispatch | tokenize | agent
-  numpy-compute | codec | torch-ops | graph-layers | all
+  numpy-compute | codec | torch-ops | graph-layers | pinned | pipeline | all
   （all = 步骤 2-5 的 10 个 C 场景；新 CPU 场景单独指定 --scene）
 
 run 通用参数:
@@ -114,6 +116,9 @@ run 通用参数:
   --codec NAME     codec 场景：base64 | gzip | zstd | tar.gz | tar.zst | video
   --size SIZE      codec 数据量（默认 64M；支持 K/M/G）
   --ops LIST       numpy-compute / torch-ops 的算子列表
+  --sizes LIST     h2d/d2h/pinned 的数据量列表（默认 1K,32K,512K,32M,512M）
+  --mode M         pinned：alloc | free | copy | both
+  --op NAME        pipeline：add | mul | relu
   --graph-block B  graph-layers：transformer | cnn | mlp | attention
   --dtype D        float32 | float64
   --n --c --h --w  形状 (默认 8 64 128 128；各场景含义见 README)
@@ -151,6 +156,9 @@ cmd_run() {
   local SCENE="dataloader" BACKEND="cpu" CPU="0" ITERS="20" WARMUP="1"
   local N=8 C=64 H=128 W=128 MARCH=""
   local CPU_RANGE="" CODEC="base64" CSIZE="64M" COPS="" GRAPH_BLOCK="transformer" DTYPE="float32"
+  local VIDEO_SIZE="1280x720" VIDEO_SECONDS="2"
+  local BATCH_SIZE="1" SEQ_LEN="512" DIM="1024" HEADS="8" MODE="both" OP="add" HOST_MEM="pinned"
+  local SIZES="" DEVICE="-1" ITERS_EXPLICIT=0
   local OUT="" LABEL=""
   local BUSY_PCT="" FAIL_IF_BUSY=0
   local SPEC_SIZE="train" SPEC_SUITE="intspeed" SPEC_ROOT=""
@@ -165,9 +173,16 @@ cmd_run() {
       --codec) CODEC="$2"; shift 2;;
       --size) CSIZE="$2"; shift 2;;
       --ops) COPS="$2"; shift 2;;
+      --op) OP="$2"; shift 2;;
       --graph-block) GRAPH_BLOCK="$2"; shift 2;;
+      --video-size) VIDEO_SIZE="$2"; shift 2;;
+      --video-seconds) VIDEO_SECONDS="$2"; shift 2;;
+      --batch-size) BATCH_SIZE="$2"; shift 2;;
+      --seq-len) SEQ_LEN="$2"; shift 2;;
+      --dim) DIM="$2"; shift 2;;
+      --heads) HEADS="$2"; shift 2;;
       --dtype) DTYPE="$2"; shift 2;;
-      --iters) ITERS="$2"; shift 2;;
+      --iters) ITERS="$2"; ITERS_EXPLICIT=1; shift 2;;
       --warmup) WARMUP="$2"; shift 2;;
       --n) N="$2"; shift 2;;
       --c) C="$2"; shift 2;;
@@ -179,7 +194,10 @@ cmd_run() {
       --label) LABEL="$2"; EXTRA+=(--label "$2"); shift 2;;
       --busy-pct) BUSY_PCT="$2"; EXTRA+=(--busy-pct "$2"); shift 2;;
       --fail-if-busy) FAIL_IF_BUSY=1; EXTRA+=(--fail-if-busy); shift;;
-      --device) EXTRA+=(--device "$2"); shift 2;;
+      --device) DEVICE="$2"; EXTRA+=(--device "$2"); shift 2;;
+      --sizes) SIZES="$2"; shift 2;;
+      --mode) MODE="$2"; shift 2;;
+      --host-mem) HOST_MEM="$2"; shift 2;;
       --spec-size) SPEC_SIZE="$2"; shift 2;;
       --spec-suite) SPEC_SUITE="$2"; shift 2;;
       --spec-root) SPEC_ROOT="$2"; shift 2;;
@@ -208,8 +226,25 @@ cmd_run() {
     N=$((R_HI - R_LO + 1))
   fi
 
+  if [[ -n "$SIZES" && ( "$SCENE" == "h2d" || "$SCENE" == "d2h" ) ]]; then
+    source_cann
+    if [[ -z "$OUT" ]]; then
+      echo "error: --scene $SCENE --sizes needs --out FILE" >&2
+      exit 2
+    fi
+    local LINK_ITERS=0
+    [[ "$ITERS_EXPLICIT" == 1 ]] && LINK_ITERS="$ITERS"
+    local L_ARGS=(--scene "$SCENE" --sizes "$SIZES" --iters "$LINK_ITERS"
+                  --backend "$BACKEND" --device "$DEVICE" --cpu "$CPU" --label "$LABEL" --out "$OUT")
+    [[ -n "$CPU_RANGE" ]] && L_ARGS+=(--cpu-range "$CPU_RANGE")
+    echo "cmd: python link_sizes.py ${L_ARGS[*]}"
+    py link_sizes.py "${L_ARGS[@]}"
+    exit $?
+  fi
+
   case "$SCENE" in
-    numpy-compute|codec|torch-ops|graph-layers)
+    numpy-compute|codec|torch-ops|graph-layers|pinned|pipeline)
+      source_cann
       if [[ -z "$CPU_RANGE" ]]; then
         if [[ "$CPU" != -1 ]]; then
           CPU_RANGE="$CPU-$CPU"
@@ -225,6 +260,11 @@ cmd_run() {
       [[ -n "$CSIZE" ]] && P_ARGS+=(--size "$CSIZE")
       [[ -n "$COPS" ]] && P_ARGS+=(--ops "$COPS")
       [[ -n "$GRAPH_BLOCK" ]] && P_ARGS+=(--graph-block "$GRAPH_BLOCK")
+      [[ -z "$SIZES" ]] && SIZES="1K,32K,512K,32M,512M"
+      P_ARGS+=(--sizes "$SIZES" --mode "$MODE")
+      P_ARGS+=(--op "$OP" --host-mem "$HOST_MEM")
+      P_ARGS+=(--video-size "$VIDEO_SIZE" --video-seconds "$VIDEO_SECONDS"
+                --batch-size "$BATCH_SIZE" --seq-len "$SEQ_LEN" --dim "$DIM" --heads "$HEADS")
       echo "cmd: python compute_bench.py ${P_ARGS[*]}"
       py compute_bench.py "${P_ARGS[@]}"
       exit $?
@@ -366,7 +406,7 @@ fi
 case "$SUB" in
   run) cmd_run "$@";;
   torch) py torch_ops.py "$@";;
-  deps) py compute_bench.py --check-deps;;
+  deps) source_cann; py compute_bench.py --check-deps;;
   report) py compare.py report "$@";;
   compare) py compare.py compare "$@";;
   glossary) py compare.py glossary "$@";;

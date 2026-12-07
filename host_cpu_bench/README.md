@@ -459,9 +459,9 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 
 ---
 
-## 7. v2 CPU 场景（numpy / codec / torch / graph）
+## 7. v2 场景（numpy / codec / torch / graph / pinned / pipeline）
 
-新场景不依赖 C 二进制，由 `compute_bench.py` 执行；先检查依赖：
+新场景由 `compute_bench.py` / `link_sizes.py` 执行；先检查依赖：
 
 ```bash
 ./run.sh deps
@@ -471,10 +471,13 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 
 | 场景 | 命令示例 | 说明 |
 |---|---|---|
-| numpy-compute | `./run.sh run --scene numpy-compute --cpu-range 64-95 --ops matmul,add,sum --iters 3 --out np.json` | NumPy 纯计算；缺 numpy 则 skip |
-| codec | `./run.sh run --scene codec --codec base64 --size 64M --cpu-range 64-67 --out c.json` | base64/gzip/zstd/tar.gz/tar.zst 已接；video 预留（需 ffmpeg + 输入样本） |
-| torch-ops | `./run.sh run --scene torch-ops --cpu-range 64-95 --out ops.json` | top20 算子；需要 torch 后端 |
-| graph-layers | `./run.sh run --scene graph-layers --graph-block transformer --cpu-range 64-95 --out g.json` | 骨架已留；torch graph 后端待联调，当前会 skip |
+| numpy-compute | `./run.sh run --scene numpy-compute --cpu-range 64-95 --ops matmul,add,sum --iters 3 --out np.json` | NumPy 单核/多核纯计算 |
+| codec | `./run.sh run --scene codec --codec base64 --size 64M --cpu-range 64-67 --out c.json` | base64 / gzip / zstd / tar.gz / tar.zst / video |
+| torch-ops | `./run.sh run --scene torch-ops --backend npu --cpu-range 64-95 --out ops.json` | top20 算子，每个算子 2 个典型 shape |
+| graph-layers | `./run.sh run --scene graph-layers --backend npu --graph-block transformer --out g.json` | transformer / cnn / mlp / attention 的不重复层 replay |
+| pinned | `./run.sh run --scene pinned --backend npu --sizes 1K,32K,512K,32M,512M --out p.json` | pinned 分配/释放/H2D/D2H |
+| pipeline | `./run.sh run --scene pipeline --backend npu --op add --size 32M --out p.json` | H2D → kernel → D2H 分阶段耗时 |
+| h2d/d2h | `./run.sh run --scene h2d --sizes 1K,32K,512K,32M,512M --out link.json` | 多数据量 Host↔Device 链路 |
 
 `--cpu-range` 是显式闭区间，例如 `64-95`；新场景不再使用 `--cores 0/1`。`agent` 也直接用：
 
@@ -484,4 +487,4 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 
 worker 数 = 范围大小；旧 `--cpu` 只保留给 legacy C 场景。
 
-`h2d`/`d2h` 多 size、`pinned`、`pipeline` 的 v2 设备侧场景尚未接入；当前先保留旧接口，等设备可用后再加。`torch-ops` 已接 CPU top20；`graph-layers`/`video` 为下一阶段。
+设备侧需要 CANN/驱动；`h2d/d2h` 多 size 由 `link_sizes.py` 调 C 场景并对每个 size 单独记一条 run。`pinned`/`pipeline`/`torch-ops`/`graph-layers` 依赖 torch 及对应后端。

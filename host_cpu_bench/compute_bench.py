@@ -38,6 +38,34 @@ TOP20 = [
     "reshape", "index_select", "scaled_dot_product_attention",
 ]
 
+# (at least) two representative shapes per op; each becomes a separate run.
+OP_SHAPES = {
+    "matmul": [{"n": 1024, "label": "1024"}, {"n": 2048, "label": "2048"}],
+    "add": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "mul": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "relu": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "gelu": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "sigmoid": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "tanh": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "dropout": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "softmax": [{"batch": 32, "dim": 4096, "label": "32x4096"}, {"batch": 8, "dim": 8192, "label": "8x8192"}],
+    "layer_norm": [{"batch": 32, "dim": 4096, "label": "32x4096"}, {"batch": 8, "dim": 8192, "label": "8x8192"}],
+    "batch_norm": [{"batch": 8, "ch": 64, "hw": 32, "label": "8x64x32x32"}],
+    "conv2d": [
+        {"batch": 1, "in_ch": 3, "hw": 224, "out_ch": 64, "label": "1x3x224x224"},
+        {"batch": 1, "in_ch": 64, "hw": 56, "out_ch": 64, "label": "1x64x56x56"},
+    ],
+    "max_pool2d": [{"batch": 1, "ch": 64, "hw": 112, "label": "1x64x112x112"}],
+    "avg_pool2d": [{"batch": 1, "ch": 64, "hw": 112, "label": "1x64x112x112"}],
+    "embedding": [{"seq": 32, "dim": 1024, "label": "32x1024"}, {"seq": 8, "dim": 1024, "label": "8x1024"}],
+    "cat": [{"dim": 2048, "label": "2048"}],
+    "transpose": [{"dim": 2048, "label": "2048"}, {"dim": 4096, "label": "4096"}],
+    "reshape": [{"dim": 2048, "label": "2048"}, {"dim": 4096, "label": "4096"}],
+    "index_select": [{"rows": 100000, "cols": 64, "label": "100k x 64"}],
+    "scaled_dot_product_attention": [{"batch": 1, "heads": 8, "seq": 512, "dim": 64, "label": "1x8x512x64"}],
+}
+
+
 
 def log(msg: str) -> None:
     print(f"[compute] {msg}", flush=True)
@@ -173,6 +201,8 @@ def _kind(scene: str) -> str:
         "codec": "codec",
         "torch-ops": "torch",
         "graph-layers": "graph",
+        "pinned": "copy",
+        "pipeline": "operator",
     }.get(scene, "cpu")
 
 
@@ -406,6 +436,53 @@ def codec_archive(args, cpus: list[int], data: dict) -> None:
         ))
 
 
+def codec_video(args, cpus: list[int], data: dict) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        data["runs"].append(skip_run("codec", "ffmpeg not installed; install ffmpeg to run video codec", cpus, "video"))
+        return
+    seconds = max(1, int(args.video_seconds))
+    frames = seconds * 30
+    threads = max(1, len(cpus))
+    with tempfile.TemporaryDirectory(prefix="hcb-video-") as td:
+        src = Path(td) / "input.mp4"
+        gen = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc2=size={args.video_size}:rate=30",
+            "-t", str(seconds), "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", str(src),
+        ]
+        p = subprocess.run(gen)
+        if p.returncode != 0:
+            # Some builds lack libx264; mpeg4 is a portable fallback.
+            gen[gen.index("libx264")] = "mpeg4"
+            if subprocess.run(gen).returncode != 0:
+                data["runs"].append(skip_run("codec", "ffmpeg cannot generate a test video", cpus, "video"))
+                return
+        size = src.stat().st_size
+        for variant, extra in (
+            ("video-decode", ["-f", "null", "-"]),
+            ("video-encode", ["-c:v", "libx264", "-preset", "veryfast", "-f", "null", "-"]),
+        ):
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-threads", str(threads),
+                   "-i", str(src)] + extra
+            before = cpu_times()
+            t0 = time.perf_counter()
+            p = subprocess.run(cmd, stdout=subprocess.DEVNULL)
+            elapsed = time.perf_counter() - t0
+            after = cpu_times()
+            if p.returncode != 0:
+                data["runs"].append(skip_run("codec", f"{variant} failed", cpus, "video"))
+                continue
+            data["runs"].append(make_run(
+                "codec", variant, elapsed, size, frames, "frames", size,
+                cpus, kind="codec", codec="video", size_bytes=size,
+                extra={"threads": threads, "frames": frames,
+                       "resolution": args.video_size,
+                       "cpu_util": round(cpu_util(before, after), 3)},
+            ))
+
+
 def codec_scene(args, cpus: list[int]) -> dict:
     data = base()
     data["label"] = args.label or socket.gethostname()
@@ -414,18 +491,307 @@ def codec_scene(args, cpus: list[int]) -> dict:
     elif args.codec in ("gzip", "zstd", "tar.gz", "tar.zst"):
         codec_archive(args, cpus, data)
     elif args.codec == "video":
-        if not shutil.which("ffmpeg"):
-            data["runs"].append(skip_run("codec", "ffmpeg not installed; install ffmpeg to run video codec", cpus, "video"))
-        else:
-            data["runs"].append(skip_run("codec", "video codec scene not implemented yet", cpus, "video"))
+        codec_video(args, cpus, data)
     else:
         data["runs"].append(skip_run("codec", f"unsupported codec {args.codec}", cpus, args.codec))
     return data
 
 
 # ---------------------------------------------------------------------------
+# pinned host memory (torch allocator, NPU/CUDA/PPU backend)
+# ---------------------------------------------------------------------------
+def pinned_scene(args, cpus: list[int]) -> dict:
+    data = base()
+    data["label"] = args.label or socket.gethostname()
+    try:
+        import torch
+    except Exception as e:
+        data["runs"].append(skip_run("pinned", f"torch unavailable: {e}; install torch first", cpus, "pinned"))
+        return data
+    backend = args.backend or "npu"
+    try:
+        device = torch.device(backend)
+        if device.type == "cpu":
+            raise RuntimeError("pinned copy needs a non-cpu device")
+    except Exception as e:
+        data["runs"].append(skip_run("pinned", f"cannot use torch device {backend}: {e}", cpus, "pinned"))
+        return data
+
+    mode = args.mode or "both"
+    host_mem = args.host_mem or "pinned"
+    pin_memory = host_mem == "pinned"
+    for raw in args.sizes.split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        nbytes = parse_size(raw)
+        label = raw
+        # first pin_memory allocation pays page-fault/driver setup; keep it out
+        warm = torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin_memory)
+        del warm
+        if mode in ("alloc", "both"):
+            t0 = time.perf_counter()
+            buf = torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin_memory)
+            alloc_s = time.perf_counter() - t0
+            data["runs"].append(make_run(
+                "pinned", f"alloc:{label}", alloc_s, nbytes, 1, "allocs",
+                int(buf.data_ptr() & 0xffff), cpus, kind="copy",
+                backend=backend, size_bytes=nbytes,
+                extra={"mode": "alloc", "host_mem": host_mem,
+                       "is_pinned": bool(buf.is_pinned())},
+            ))
+            del buf
+        if mode in ("free", "both"):
+            buf = torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin_memory)
+            t0 = time.perf_counter()
+            del buf
+            free_s = time.perf_counter() - t0
+            data["runs"].append(make_run(
+                "pinned", f"free:{label}", free_s, 0, 1, "frees", 0,
+                cpus, kind="copy", backend=backend, size_bytes=nbytes,
+                extra={"mode": "free", "host_mem": host_mem},
+            ))
+        if mode in ("copy", "both"):
+            host = torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin_memory)
+            dev = host.to(device)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            elif device.type == "npu":
+                torch.npu.synchronize()
+            t0 = time.perf_counter()
+            dev = host.to(device, non_blocking=True)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            elif device.type == "npu":
+                torch.npu.synchronize()
+            h2d_s = time.perf_counter() - t0
+            data["runs"].append(make_run(
+                "pinned", f"h2d:{label}", h2d_s, nbytes, 1, "copies", 0,
+                cpus, kind="copy", backend=backend, size_bytes=nbytes,
+                extra={"mode": "copy", "direction": "h2d", "host_mem": host_mem},
+            ))
+            t0 = time.perf_counter()
+            back = dev.to("cpu", non_blocking=True)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            elif device.type == "npu":
+                torch.npu.synchronize()
+            d2h_s = time.perf_counter() - t0
+            data["runs"].append(make_run(
+                "pinned", f"d2h:{label}", d2h_s, nbytes, 1, "copies", 0,
+                cpus, kind="copy", backend=backend, size_bytes=nbytes,
+                extra={"mode": "copy", "direction": "d2h", "host_mem": host_mem},
+            ))
+            del host, dev, back
+    return data
+
+
+# ---------------------------------------------------------------------------
+# full operator pipeline (replaces standalone launch/dispatch for v2)
+# ---------------------------------------------------------------------------
+def pipeline_scene(args, cpus: list[int]) -> dict:
+    data = base()
+    data["label"] = args.label or socket.gethostname()
+    try:
+        import torch
+    except Exception as e:
+        data["runs"].append(skip_run("pipeline", f"torch unavailable: {e}; install torch first", cpus, args.op))
+        return data
+    backend = args.backend or "npu"
+    try:
+        device = torch.device(backend)
+        if device.type == "cpu":
+            raise RuntimeError("pipeline needs a non-cpu device")
+    except Exception as e:
+        data["runs"].append(skip_run("pipeline", f"cannot use torch device {backend}: {e}", cpus, args.op))
+        return data
+
+    nbytes = parse_size(args.size)
+    elems = max(1, nbytes // 4)
+    dtype = torch.float32
+    host = torch.randn(elems, dtype=dtype, pin_memory=True)
+    dev = host.to(device)
+    if device.type == "npu":
+        torch.npu.synchronize()
+    elif device.type == "cuda":
+        torch.cuda.synchronize()
+
+    stages = []
+
+    def timed(name, fn):
+        if device.type == "npu":
+            torch.npu.synchronize()
+        elif device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        out = fn()
+        if device.type == "npu":
+            torch.npu.synchronize()
+        elif device.type == "cuda":
+            torch.cuda.synchronize()
+        us = (time.perf_counter() - t0) * 1e6
+        stages.append({"name": name, "us": us})
+        return out
+
+    op = args.op or "add"
+    if op == "add":
+        work = lambda: torch.add(dev, dev)
+    elif op == "mul":
+        work = lambda: torch.mul(dev, dev)
+    elif op == "relu":
+        work = lambda: torch.relu(dev)
+    else:
+        op = "add"
+        work = lambda: torch.add(dev, dev)
+
+    h2d = timed("h2d", lambda: host.to(device, non_blocking=True))
+    # first kernel launch may include JIT/compile on NPU; warm it outside timing
+    for _ in range(3):
+        work()
+    if device.type == "npu":
+        torch.npu.synchronize()
+    elif device.type == "cuda":
+        torch.cuda.synchronize()
+    stages.clear()
+    h2d = timed("h2d", lambda: host.to(device, non_blocking=True))
+    out = timed("kernel", work)
+    back = timed("d2h", lambda: out.to("cpu", non_blocking=True))
+    total_us = sum(s["us"] for s in stages)
+    data["runs"].append(make_run(
+        "pipeline", f"{op}:{args.size}", total_us / 1e6, nbytes, 1, "ops",
+        int(float(back.reshape(-1)[0]) * 1e6), cpus, kind="operator",
+        backend=backend, op_name=op, size_bytes=nbytes,
+        extra={"stages": stages, "stage_total_us": total_us,
+               "host_mem": "pinned", "device": backend},
+    ))
+    return data
+
+
+# ---------------------------------------------------------------------------
 # optional torch scenes
 # ---------------------------------------------------------------------------
+def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
+    data = base()
+    data["label"] = args.label or socket.gethostname()
+    if device.type not in ("npu", "cuda"):
+        data["runs"].append(skip_run(
+            "graph-layers",
+            f"graph replay requires npu/cuda backend, got {device.type}",
+            cpus, args.graph_block,
+        ))
+        return data
+
+    dtype = torch.float32 if args.dtype == "float32" else torch.float64
+    bsz, seq, dim, heads = args.batch_size, args.seq_len, args.dim, args.heads
+    head_dim = dim // heads
+
+    def t(x):
+        return x.to(device=device, dtype=dtype)
+
+    def mlp(x):
+        h = F.gelu(F.linear(x, w1, b1))
+        return F.linear(h, w2, b2) + x
+
+    def attention(x):
+        qkv = F.linear(F.layer_norm(x, (dim,)), wqkv, bqkv)
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(bsz, seq, heads, head_dim).transpose(1, 2)
+        k = k.view(bsz, seq, heads, head_dim).transpose(1, 2)
+        v = v.view(bsz, seq, heads, head_dim).transpose(1, 2)
+        # Manual SDPA (matmul -> softmax -> matmul). torch's fused SDPA may
+        # launch an internal stream that NPU graph capture cannot join.
+        scores = (q @ k.transpose(-2, -1)) * (head_dim ** -0.5)
+        h = torch.softmax(scores, dim=-1) @ v
+        h = h.transpose(1, 2).contiguous().view(bsz, seq, dim)
+        return F.linear(h, wo, bo) + x
+
+    def transformer(x):
+        x = attention(x)
+        return mlp(x)
+
+    def cnn(x):
+        h = F.relu(F.batch_norm(F.conv2d(x, cw1, cb1), cm1, cv1, training=False))
+        h = F.max_pool2d(h, 2)
+        h = F.relu(F.batch_norm(F.conv2d(h, cw2, cb2), cm2, cv2, training=False))
+        return h
+
+    block = args.graph_block
+    if block in ("transformer", "attention", "mlp"):
+        x = t(torch.randn(bsz, seq, dim))
+        w1 = t(torch.randn(dim * 4, dim))
+        b1 = t(torch.randn(dim * 4))
+        w2 = t(torch.randn(dim, dim * 4))
+        b2 = t(torch.randn(dim))
+        wqkv = t(torch.randn(dim * 3, dim))
+        bqkv = t(torch.randn(dim * 3))
+        wo = t(torch.randn(dim, dim))
+        bo = t(torch.randn(dim))
+        fn = {"transformer": transformer, "attention": attention, "mlp": mlp}[block]
+    elif block == "cnn":
+        x = t(torch.randn(1, 3, 224, 224))
+        cw1 = t(torch.randn(16, 3, 3, 3))
+        cb1 = t(torch.randn(16))
+        cw2 = t(torch.randn(32, 16, 3, 3))
+        cb2 = t(torch.randn(32))
+        cm1 = t(torch.zeros(16))
+        cv1 = t(torch.ones(16))
+        cm2 = t(torch.zeros(32))
+        cv2 = t(torch.ones(32))
+        fn = cnn
+    else:
+        data["runs"].append(skip_run("graph-layers", f"unknown block {block}", cpus, block))
+        return data
+
+    def sync():
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        else:
+            torch.npu.synchronize()
+
+    graph_mode = "eager-fallback"
+    g = None
+    try:
+        for _ in range(2):
+            fn(x)
+        sync()
+        if device.type == "cuda":
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out = fn(x)
+        else:
+            g = torch.npu.NPUGraph()
+            with torch.npu.graph(g):
+                out = fn(x)
+        sync()
+        graph_mode = "npu-graph" if device.type == "npu" else "cuda-graph"
+    except Exception as e:
+        log(f"graph capture failed ({e}); falling back to eager block")
+        g = None
+        out = fn(x)
+
+    before = cpu_times()
+    t0 = time.perf_counter()
+    for _ in range(max(1, args.iters)):
+        if g is not None:
+            g.replay()
+        else:
+            out = fn(x)
+        sync()
+    seconds = time.perf_counter() - t0
+    after = cpu_times()
+    checksum = int(float(out.reshape(-1)[0].item()) * 1e6)
+    data["runs"].append(make_run(
+        "graph-layers", block, seconds, 0, max(1, args.iters), "graphs", checksum,
+        cpus, kind="graph", backend=device.type, extra={
+            "graph_block": block, "graph_mode": graph_mode,
+            "batch_size": bsz, "seq_len": seq, "dim": dim, "heads": heads,
+            "cpu_util": round(cpu_util(before, after), 3),
+            "rate_mbs": (max(1, args.iters) / seconds) if seconds else 0.0,
+        },
+    ))
+    return data
+
+
 def torch_scene(args, cpus: list[int], graph: bool) -> dict:
     data = base()
     data["label"] = args.label or socket.gethostname()
@@ -437,22 +803,18 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                                      f"torch unavailable: {e}; install torch first", cpus))
         return data
 
-    if graph:
-        data["runs"].append(skip_run(
-            "graph-layers",
-            "torch graph-layers backend not wired yet; needs CUDA/NPU/PPU graph smoke test",
-            cpus,
-        ))
-        return data
-
     backend = args.backend or "cpu"
     try:
         device = torch.device(backend)
         if device.type == "cpu":
             torch.set_num_threads(max(1, len(cpus)))
     except Exception as e:
-        data["runs"].append(skip_run("torch-ops", f"cannot use torch device {backend}: {e}", cpus))
+        data["runs"].append(skip_run("graph-layers" if graph else "torch-ops",
+                                     f"cannot use torch device {backend}: {e}", cpus))
         return data
+
+    if graph:
+        return graph_scene_impl(torch, F, args, cpus, device)
 
     dtype = torch.float32 if args.dtype == "float32" else torch.float64
     ops = [x.strip() for x in (args.ops or ",".join(TOP20)).split(",") if x.strip()]
@@ -469,88 +831,106 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
             if hasattr(mod, "synchronize"):
                 mod.synchronize()
 
-    def build(op):
+    def build(op, s):
         if op in ("add", "mul"):
-            a = t(torch.randn(4 * 1024 * 1024))
-            b = t(torch.randn(4 * 1024 * 1024))
+            n = s.get("elems", 4 * 1024 * 1024)
+            a = t(torch.randn(n))
+            b = t(torch.randn(n))
             fn = (lambda: a + b) if op == "add" else (lambda: a * b)
             return fn, a.numel() * 4 * 3
         if op == "matmul":
-            a = t(torch.randn(1024, 1024))
-            b = t(torch.randn(1024, 1024))
-            return (lambda: a @ b), 1024 * 1024 * 4 * 3
+            n = s.get("n", 1024)
+            a = t(torch.randn(n, n))
+            b = t(torch.randn(n, n))
+            return (lambda: a @ b), n * n * 4 * 3
         if op in ("relu", "gelu", "sigmoid", "tanh"):
-            a = t(torch.randn(8 * 1024 * 1024))
+            n = s.get("elems", 4 * 1024 * 1024)
+            a = t(torch.randn(n))
             f = {"relu": F.relu, "gelu": F.gelu, "sigmoid": torch.sigmoid, "tanh": torch.tanh}[op]
             return (lambda: f(a)), a.numel() * 4 * 2
         if op == "softmax":
-            a = t(torch.randn(32, 4096))
+            batch, dim = s.get("batch", 32), s.get("dim", 4096)
+            a = t(torch.randn(batch, dim))
             return (lambda: torch.softmax(a, dim=-1)), a.numel() * 4 * 2
         if op == "layer_norm":
-            a = t(torch.randn(32, 4096))
-            return (lambda: F.layer_norm(a, (4096,))), a.numel() * 4 * 2
+            batch, dim = s.get("batch", 32), s.get("dim", 4096)
+            a = t(torch.randn(batch, dim))
+            return (lambda: F.layer_norm(a, (dim,))), a.numel() * 4 * 2
         if op == "batch_norm":
-            a = t(torch.randn(8, 64, 32, 32))
-            m = t(torch.zeros(64))
-            v = t(torch.ones(64))
+            batch, ch, hw = s.get("batch", 8), s.get("ch", 64), s.get("hw", 32)
+            a = t(torch.randn(batch, ch, hw, hw))
+            m = t(torch.zeros(ch))
+            v = t(torch.ones(ch))
             return (lambda: F.batch_norm(a, m, v, training=False)), a.numel() * 4 * 2
         if op == "conv2d":
-            a = t(torch.randn(1, 3, 224, 224))
-            w = t(torch.randn(64, 3, 3, 3))
+            batch, in_ch, hw, out_ch = s.get("batch", 1), s.get("in_ch", 3), s.get("hw", 224), s.get("out_ch", 64)
+            a = t(torch.randn(batch, in_ch, hw, hw))
+            w = t(torch.randn(out_ch, in_ch, 3, 3))
             return (lambda: F.conv2d(a, w)), a.numel() * 4 * 2
         if op in ("max_pool2d", "avg_pool2d"):
-            a = t(torch.randn(1, 64, 112, 112))
+            batch, ch, hw = s.get("batch", 1), s.get("ch", 64), s.get("hw", 112)
+            a = t(torch.randn(batch, ch, hw, hw))
             f = F.max_pool2d if op == "max_pool2d" else F.avg_pool2d
             return (lambda: f(a, 2)), a.numel() * 4 * 2
         if op == "embedding":
-            idx = torch.randint(0, 30000, (32, 512), device=device)
-            w = t(torch.randn(30000, 1024))
+            seq, dim = s.get("seq", 32), s.get("dim", 1024)
+            idx = torch.randint(0, 30000, (seq, 512), device=device)
+            w = t(torch.randn(30000, dim))
             return (lambda: F.embedding(idx, w)), idx.numel() * 4 * 2
         if op == "dropout":
-            a = t(torch.randn(8 * 1024 * 1024))
+            n = s.get("elems", 4 * 1024 * 1024)
+            a = t(torch.randn(n))
             return (lambda: F.dropout(a, p=0.1, training=True)), a.numel() * 4 * 2
         if op == "cat":
-            a = t(torch.randn(1, 2048, 2048))
-            b = t(torch.randn(1, 2048, 2048))
+            d = s.get("dim", 2048)
+            a = t(torch.randn(1, d, d))
+            b = t(torch.randn(1, d, d))
             return (lambda: torch.cat([a, b], dim=0)), a.numel() * 4 * 3
         if op == "transpose":
-            a = t(torch.randn(2048, 2048))
+            d = s.get("dim", 2048)
+            a = t(torch.randn(d, d))
             return (lambda: torch.transpose(a, 0, 1)), a.numel() * 4 * 2
         if op == "reshape":
-            a = t(torch.randn(2048, 2048))
+            d = s.get("dim", 2048)
+            a = t(torch.randn(d, d))
             return (lambda: a.reshape(-1)), a.numel() * 4 * 2
         if op == "index_select":
-            a = t(torch.randn(100000, 64))
-            idx = torch.randint(0, 100000, (100000,), device=device)
+            rows, cols = s.get("rows", 100000), s.get("cols", 64)
+            a = t(torch.randn(rows, cols))
+            idx = torch.randint(0, rows, (rows,), device=device)
             return (lambda: torch.index_select(a, 0, idx)), a.numel() * 4 * 2
         if op == "scaled_dot_product_attention":
-            q = t(torch.randn(1, 8, 512, 64))
-            k = t(torch.randn(1, 8, 512, 64))
-            v = t(torch.randn(1, 8, 512, 64))
+            b, h, sq, d = s.get("batch", 1), s.get("heads", 8), s.get("seq", 512), s.get("dim", 64)
+            q = t(torch.randn(b, h, sq, d))
+            k = t(torch.randn(b, h, sq, d))
+            v = t(torch.randn(b, h, sq, d))
             return (lambda: F.scaled_dot_product_attention(q, k, v)), q.numel() * 4 * 4
         raise ValueError(f"unsupported op {op}")
 
     for op in ops:
-        try:
-            fn, bytes_in = build(op)
-            out = fn()
-            sync()
-            before = cpu_times()
-            t0 = time.perf_counter()
-            for _ in range(iters):
+        for spec in OP_SHAPES.get(op, [{"label": "default"}]):
+            label = spec.get("label", "default")
+            try:
+                fn, bytes_in = build(op, spec)
                 out = fn()
-            sync()
-            seconds = time.perf_counter() - t0
-            after = cpu_times()
-            checksum = int(float(out.reshape(-1)[0].item()) * 1e6)
-            data["runs"].append(make_run(
-                "torch-ops", op, seconds, bytes_in * iters, iters, "ops", checksum, cpus,
-                kind="torch", backend=backend, op_name=op, dtype=args.dtype,
-                extra={"cpu_util": round(cpu_util(before, after), 3),
-                       "device": backend},
-            ))
-        except Exception as e:
-            data["runs"].append(skip_run("torch-ops", f"{op} failed: {e}", cpus, op))
+                sync()
+                before = cpu_times()
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    out = fn()
+                sync()
+                seconds = time.perf_counter() - t0
+                after = cpu_times()
+                checksum = int(float(out.reshape(-1)[0].item()) * 1e6)
+                data["runs"].append(make_run(
+                    "torch-ops", f"{op}:{label}", seconds, bytes_in * iters, iters,
+                    "ops", checksum, cpus, kind="torch", backend=backend,
+                    op_name=op, dtype=args.dtype,
+                    extra={"cpu_util": round(cpu_util(before, after), 3),
+                           "device": backend, "shape": label},
+                ))
+            except Exception as e:
+                data["runs"].append(skip_run("torch-ops", f"{op}:{label} failed: {e}", cpus, f"{op}:{label}"))
     return data
 
 
@@ -589,7 +969,7 @@ def check_deps() -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--scene", choices=["numpy-compute", "codec", "torch-ops", "graph-layers"])
+    p.add_argument("--scene", choices=["numpy-compute", "codec", "torch-ops", "graph-layers", "pinned", "pipeline"])
     p.add_argument("--cpu-range", default="")
     p.add_argument("--cpu", type=int, default=None)
     p.add_argument("--cpu-count", type=int, default=None)
@@ -598,11 +978,21 @@ def main(argv=None) -> int:
     p.add_argument("--iters", type=int, default=3)
     p.add_argument("--size", default="64M")
     p.add_argument("--codec", default="base64")
+    p.add_argument("--sizes", default="1K,32K,512K,32M,512M")
+    p.add_argument("--mode", default="both")
+    p.add_argument("--host-mem", choices=["pinned", "pageable"], default="pinned")
+    p.add_argument("--op", default="add")
     p.add_argument("--ops", default="")
     p.add_argument("--matrix", type=int, default=1024)
     p.add_argument("--elements", type=int, default=8 * 1024 * 1024)
     p.add_argument("--dtype", choices=["float32", "float64"], default="float32")
     p.add_argument("--graph-block", default="transformer")
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--dim", type=int, default=1024)
+    p.add_argument("--heads", type=int, default=8)
+    p.add_argument("--video-size", default="1280x720")
+    p.add_argument("--video-seconds", type=int, default=2)
     p.add_argument("--backend", default="cpu")
     p.add_argument("--check-deps", action="store_true")
     args = p.parse_args(argv)
@@ -627,6 +1017,10 @@ def main(argv=None) -> int:
         data = torch_scene(args, cpus, False)
     elif args.scene == "graph-layers":
         data = torch_scene(args, cpus, True)
+    elif args.scene == "pinned":
+        data = pinned_scene(args, cpus)
+    elif args.scene == "pipeline":
+        data = pipeline_scene(args, cpus)
     else:
         p.print_help()
         return 2
