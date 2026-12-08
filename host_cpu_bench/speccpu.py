@@ -161,6 +161,39 @@ def _add_fcommon(text: str) -> str:
     return new
 
 
+def prepare_flags(root: Path) -> Path:
+    """Write a local flags description for -fcommon.
+
+    SPEC's flags checker marks -fcommon as unknown unless it is described in a
+    flags file, which makes the whole run INVALID and leaves every ratio as
+    "--". Declare it locally so the GCC 10+ x264 workaround stays usable.
+    """
+    path = root / "config" / "host_cpu_bench.flags.xml"
+    text = """<?xml version="1.0"?>
+<!DOCTYPE flagsdescription SYSTEM "http://www.spec.org/dtd/cpuflags2.dtd">
+<flagsdescription>
+<filename>host_cpu_bench</filename>
+<title>host_cpu_bench local GCC flags</title>
+<header>
+<![CDATA[
+<p>Local workaround flags for host_cpu_bench.</p>
+]]>
+</header>
+<flag name="fcommon" class="portability" regexp="-fcommon">
+<example>-fcommon</example>
+<![CDATA[
+<p>Place uninitialized global variables in a common block. GCC 10+ defaults
+to -fno-common, which breaks SPEC CPU 2017 625.x264_s.</p>
+]]>
+</flag>
+</flagsdescription>
+"""
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+        path.write_text(text, encoding="utf-8")
+        log(f"flags {path}")
+    return path
+
+
 def prepare_config(root: Path, size: str = "train") -> str:
     cfgdir = root / "config"
     example = cfgdir / example_config_name()
@@ -199,6 +232,7 @@ default:
    reportable      = {reportable}
    mean_anyway     = 0
    ignore_errors   = 0
+   output_format   = text,csv
    teeout          = 1
    makeflags       = -j{max(1, os.cpu_count() or 1)}
 """
@@ -428,6 +462,7 @@ def run_runcpu(
     no_build: bool = False,
 ) -> dict:
     cfg = prepare_config(root, size)
+    flags = prepare_flags(root)
     shrc = root / "shrc"
     if not shrc.is_file():
         raise FileNotFoundError(f"no shrc under {root}")
@@ -437,6 +472,8 @@ def run_runcpu(
         "--tune=base",
         f"--size={size}",
         f"--iterations={iters}",
+        "--output_format=text,csv",
+        f"--flagsurl={shlex.quote(str(flags))}",
     ]
     if no_build:
         runcpu_args.append("--nobuild")
