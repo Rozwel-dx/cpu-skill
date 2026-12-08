@@ -199,7 +199,6 @@ default:
    reportable      = {reportable}
    mean_anyway     = 0
    ignore_errors   = 0
-   output_format   = text,csv
    teeout          = 1
    makeflags       = -j{max(1, os.cpu_count() or 1)}
 """
@@ -438,7 +437,6 @@ def run_runcpu(
         "--tune=base",
         f"--size={size}",
         f"--iterations={iters}",
-        "--output_format=text,csv",
     ]
     if no_build:
         runcpu_args.append("--nobuild")
