@@ -169,9 +169,9 @@ Examples（每个参数的影响见上方）:
   ./run.sh run --scene torch-ops --backend npu --device 7 \
     --ops add,matmul --iters 3 --cpu-range 16-30 --out torch-steps.json
 
-  # 完整往返：32M add 的 H2D/kernel/D2H 分阶段
+  # 完整往返：top20 每个算子的 H2D/kernel/D2H 分阶段
   ./run.sh run --scene pipeline --backend npu --device 7 \
-    --op add --size 32M --cpu-range 16-30 --out pipeline.json
+    --ops add,matmul,softmax --cpu-range 16-30 --out pipeline.json
 
   # 多 size 拷贝：必须给 --sizes；不同 size 分开记，不能平均
   ./run.sh run --scene h2d --backend ascend --device 7 \
@@ -191,7 +191,7 @@ cmd_run() {
   local N=8 C=64 H=128 W=128 MARCH=""
   local CPU_RANGE="" CODEC="base64" CSIZE="64M" COPS="" GRAPH_BLOCK="transformer" DTYPE="float32"
   local VIDEO_SIZE="1280x720" VIDEO_SECONDS="2"
-  local BATCH_SIZE="1" SEQ_LEN="512" DIM="1024" HEADS="8" MODE="both" OP="add" HOST_MEM="pinned"
+  local BATCH_SIZE="1" SEQ_LEN="512" DIM="1024" HEADS="8" MODE="both" OP="" HOST_MEM="pinned"
   local SIZES="" DEVICE="-1" ITERS_EXPLICIT=0
   local OUT="" LABEL=""
   local BUSY_PCT="" FAIL_IF_BUSY=0
@@ -570,7 +570,7 @@ EOF
   run_one pinned-pageable bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pageable \
     --cpu-range "$CPU_RANGE" --sizes "$SIZES" --device "$DEVICE" --out "$OUTDIR/pinned-pageable.json"
   run_one pipeline bash "$ROOT/run.sh" run --scene pipeline --backend "$PY_BACKEND" \
-    --cpu-range "$CPU_RANGE" --op add --size 32M --device "$DEVICE" --out "$OUTDIR/pipeline-add.json"
+    --cpu-range "$CPU_RANGE" --device "$DEVICE" --out "$OUTDIR/pipeline.json"
 
   local SKIPPED=0
   if command -v python3 >/dev/null 2>&1; then

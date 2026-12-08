@@ -630,13 +630,107 @@ def pinned_scene(args, cpus: list[int]) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# full operator pipeline (replaces standalone launch/dispatch for v2)
+# full operator pipeline (per-op H2D -> operator -> D2H)
 # ---------------------------------------------------------------------------
+def _pin_host(x):
+    try:
+        return x.pin_memory()
+    except Exception:
+        return x
+
+
+def build_pipeline_case(torch, F, op, spec, device, dtype):
+    """Return (host_inputs, run(dev_inputs), bytes_in).
+
+    Weights/constants stay resident on device; only activations/indices are
+    copied H2D each iteration. This mirrors a model layer whose weights are
+    already loaded, while the op input/output crosses the host boundary.
+    """
+    def h(*shape):
+        return _pin_host(torch.randn(*shape, dtype=dtype))
+
+    def hi(*shape, high=30000):
+        return _pin_host(torch.randint(0, high, shape, dtype=torch.int64))
+
+    if op in ("add", "mul"):
+        n = spec.get("elems", 4 * 1024 * 1024)
+        a, b = h(n), h(n)
+        return [a, b], (lambda d: d[0] + d[1] if op == "add" else d[0] * d[1]), a.numel() * 4 * 2
+    if op == "matmul":
+        n = spec.get("n", 1024)
+        a = h(n, n)
+        w = torch.randn(n, n, dtype=dtype, device=device)
+        return [a], (lambda d: d[0] @ w), n * n * 4 * 2
+    if op in ("relu", "gelu", "sigmoid", "tanh", "dropout"):
+        n = spec.get("elems", 4 * 1024 * 1024)
+        a = h(n)
+        f = {"relu": F.relu, "gelu": F.gelu, "sigmoid": torch.sigmoid,
+             "tanh": torch.tanh, "dropout": lambda x: F.dropout(x, 0.1, True)}[op]
+        return [a], (lambda d: f(d[0])), a.numel() * 4
+    if op == "softmax":
+        b, d = spec.get("batch", 32), spec.get("dim", 4096)
+        a = h(b, d)
+        return [a], (lambda x: torch.softmax(x[0], dim=-1)), a.numel() * 4
+    if op == "layer_norm":
+        b, d = spec.get("batch", 32), spec.get("dim", 4096)
+        a = h(b, d)
+        g = torch.randn(d, dtype=dtype, device=device)
+        be = torch.randn(d, dtype=dtype, device=device)
+        return [a], (lambda x: F.layer_norm(x[0], (d,), g, be)), a.numel() * 4
+    if op == "batch_norm":
+        b, ch, hw = spec.get("batch", 8), spec.get("ch", 64), spec.get("hw", 32)
+        a = h(b, ch, hw, hw)
+        m = torch.zeros(ch, dtype=dtype, device=device)
+        v = torch.ones(ch, dtype=dtype, device=device)
+        g = torch.ones(ch, dtype=dtype, device=device)
+        be = torch.zeros(ch, dtype=dtype, device=device)
+        return [a], (lambda x: F.batch_norm(x[0], m, v, g, be, training=False)), a.numel() * 4
+    if op == "conv2d":
+        b, ic, hw, oc = spec.get("batch", 1), spec.get("in_ch", 3), spec.get("hw", 224), spec.get("out_ch", 64)
+        a = h(b, ic, hw, hw)
+        w = torch.randn(oc, ic, 3, 3, dtype=dtype, device=device)
+        be = torch.randn(oc, dtype=dtype, device=device)
+        return [a], (lambda x: F.conv2d(x[0], w, be)), a.numel() * 4
+    if op in ("max_pool2d", "avg_pool2d"):
+        b, ch, hw = spec.get("batch", 1), spec.get("ch", 64), spec.get("hw", 112)
+        a = h(b, ch, hw, hw)
+        f = F.max_pool2d if op == "max_pool2d" else F.avg_pool2d
+        return [a], (lambda x: f(x[0], 2)), a.numel() * 4
+    if op == "embedding":
+        seq, dim = spec.get("seq", 32), spec.get("dim", 1024)
+        idx = hi(seq, 512)
+        w = torch.randn(30000, dim, dtype=dtype, device=device)
+        return [idx], (lambda x: F.embedding(x[0], w)), idx.numel() * 8
+    if op == "cat":
+        d = spec.get("dim", 2048)
+        a, b = h(1, d, d), h(1, d, d)
+        return [a, b], (lambda x: torch.cat([x[0], x[1]], dim=0)), a.numel() * 4 * 2
+    if op == "transpose":
+        d = spec.get("dim", 2048)
+        a = h(d, d)
+        return [a], (lambda x: torch.transpose(x[0], 0, 1)), a.numel() * 4
+    if op == "reshape":
+        d = spec.get("dim", 2048)
+        a = h(d, d)
+        return [a], (lambda x: x[0].reshape(-1)), a.numel() * 4
+    if op == "index_select":
+        rows, cols = spec.get("rows", 100000), spec.get("cols", 64)
+        a = h(rows, cols)
+        idx = hi(rows, high=rows)
+        return [a, idx], (lambda x: torch.index_select(x[0], 0, x[1])), a.numel() * 4 + idx.numel() * 8
+    if op == "scaled_dot_product_attention":
+        b, hh, sq, d = spec.get("batch", 1), spec.get("heads", 8), spec.get("seq", 512), spec.get("dim", 64)
+        q, k, v = h(b, hh, sq, d), h(b, hh, sq, d), h(b, hh, sq, d)
+        return [q, k, v], (lambda x: F.scaled_dot_product_attention(x[0], x[1], x[2])), q.numel() * 4 * 3
+    raise ValueError(f"unsupported pipeline op {op}")
+
+
 def pipeline_scene(args, cpus: list[int]) -> dict:
     data = base()
     data["label"] = args.label or socket.gethostname()
     try:
         import torch
+        import torch.nn.functional as F
     except Exception as e:
         data["runs"].append(skip_run("pipeline", f"torch unavailable: {e}; install torch first", cpus, args.op))
         return data
@@ -649,64 +743,52 @@ def pipeline_scene(args, cpus: list[int]) -> dict:
         data["runs"].append(skip_run("pipeline", f"cannot use torch device {backend}: {e}", cpus, args.op))
         return data
 
-    nbytes = parse_size(args.size)
-    elems = max(1, nbytes // 4)
-    dtype = torch.float32
-    host = torch.randn(elems, dtype=dtype, pin_memory=True)
-    dev = host.to(device)
-    if device.type == "npu":
-        torch.npu.synchronize()
-    elif device.type == "cuda":
-        torch.cuda.synchronize()
+    dtype = torch.float32 if args.dtype == "float32" else torch.float64
+    ops = [x.strip() for x in (args.ops or args.op or ",".join(TOP20)).split(",") if x.strip()]
 
-    stages = []
-
-    def timed(name, fn):
+    def sync():
         if device.type == "npu":
             torch.npu.synchronize()
         elif device.type == "cuda":
             torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        out = fn()
-        if device.type == "npu":
-            torch.npu.synchronize()
-        elif device.type == "cuda":
-            torch.cuda.synchronize()
-        us = (time.perf_counter() - t0) * 1e6
-        stages.append({"name": name, "us": us})
-        return out
 
-    op = args.op or "add"
-    if op == "add":
-        work = lambda: torch.add(dev, dev)
-    elif op == "mul":
-        work = lambda: torch.mul(dev, dev)
-    elif op == "relu":
-        work = lambda: torch.relu(dev)
-    else:
-        op = "add"
-        work = lambda: torch.add(dev, dev)
+    for op in ops:
+        for spec in OP_SHAPES.get(op, [{"label": "default"}]):
+            label = spec.get("label", "default")
+            try:
+                hosts, fn, bytes_in = build_pipeline_case(torch, F, op, spec, device, dtype)
+                # warmup: weights are already resident; only activation path warms
+                for _ in range(2):
+                    devs = [x.to(device) for x in hosts]
+                    fn(devs)
+                sync()
 
-    h2d = timed("h2d", lambda: host.to(device, non_blocking=True))
-    # first kernel launch may include JIT/compile on NPU; warm it outside timing
-    for _ in range(3):
-        work()
-    if device.type == "npu":
-        torch.npu.synchronize()
-    elif device.type == "cuda":
-        torch.cuda.synchronize()
-    stages.clear()
-    h2d = timed("h2d", lambda: host.to(device, non_blocking=True))
-    out = timed("kernel", work)
-    back = timed("d2h", lambda: out.to("cpu", non_blocking=True))
-    total_us = sum(s["us"] for s in stages)
-    data["runs"].append(make_run(
-        "pipeline", f"{op}:{args.size}", total_us / 1e6, nbytes, 1, "ops",
-        int(float(back.reshape(-1)[0]) * 1e6), cpus, kind="operator",
-        backend=backend, op_name=op, size_bytes=nbytes,
-        extra={"stages": stages, "stage_total_us": total_us,
-               "host_mem": "pinned", "device": backend},
-    ))
+                stages = []
+
+                def timed(name, call):
+                    sync()
+                    t0 = time.perf_counter()
+                    out = call()
+                    sync()
+                    us = (time.perf_counter() - t0) * 1e6
+                    stages.append({"name": name, "us": round(us, 3)})
+                    return out
+
+                devs = timed("h2d", lambda: [x.to(device, non_blocking=True) for x in hosts])
+                out = timed("kernel", lambda: fn(devs))
+                back = timed("d2h", lambda: out.to("cpu", non_blocking=True))
+                total_us = sum(s["us"] for s in stages)
+                checksum = int(float(back.reshape(-1)[0]) * 1e6)
+                data["runs"].append(make_run(
+                    "pipeline", f"{op}:{label}", total_us / 1e6, bytes_in, 1,
+                    "ops", checksum, cpus, kind="operator", backend=backend,
+                    op_name=op, dtype=args.dtype, size_bytes=bytes_in,
+                    extra={"stages": stages, "stage_total_us": round(total_us, 3),
+                           "pipeline_mode": "per-op", "host_mem": "pinned",
+                           "device": backend, "shape": label},
+                ))
+            except Exception as e:
+                data["runs"].append(skip_run("pipeline", f"{op}:{label} failed: {e}", cpus, f"{op}:{label}"))
     return data
 
 
@@ -1086,7 +1168,7 @@ def main(argv=None) -> int:
     p.add_argument("--sizes", default="1K,32K,512K,32M,512M")
     p.add_argument("--mode", default="both")
     p.add_argument("--host-mem", choices=["pinned", "pageable"], default="pinned")
-    p.add_argument("--op", default="add")
+    p.add_argument("--op", default="")
     p.add_argument("--device", type=int, default=-1)
     p.add_argument("--ops", default="")
     p.add_argument("--matrix", type=int, default=1024)

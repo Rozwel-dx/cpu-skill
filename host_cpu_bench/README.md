@@ -10,6 +10,8 @@
 - `h2d` / `d2h` 只保留多 size 包装器：必须用 `--sizes`；
 - 完整旧场景说明仅作历史参考，实际请以 `./run.sh list` 和 `./run.sh --help` 为准。
 
+每个场景的完整设计说明见 [SCENES.md](SCENES.md)。
+
 | 类别 | 场景 | kind | 说明 |
 |---|---|---|---|
 | SPEC | `speccpu` | `spec` | 单独运行，不进 all-v2 |
@@ -21,8 +23,8 @@
 | CPU | `codec` | `codec` | base64 / gzip / zstd / tar.gz / video |
 | 设备 | `h2d` / `d2h` | `copy` | 多 size，必须 `--sizes` |
 | 设备 | `pinned` | `copy` | alloc / free / h2d / d2h |
-| 设备 | `pipeline` | `operator` | H2D → kernel → D2H 分阶段 |
-| 设备 | `torch-ops` | `torch` | top20 算子，带 dispatch/device/sync 分步 |
+| 设备 | `pipeline` | `operator` | top20 每个算子的 H2D → kernel → D2H 完整往返 |
+| 设备 | `torch-ops` | `torch` | top20 设备内算子，带 dispatch/device/sync 分步 |
 | 图 | `graph-layers` | `graph` | transformer / cnn / mlp / attention |
 
 ## 1. 常用命令
@@ -42,9 +44,9 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 ./run.sh run --scene torch-ops --backend npu --device 7 \
   --ops add,matmul --iters 3 --cpu-range 16-30 --out torch-steps.json
 
-# 完整往返：H2D/kernel/D2H 分阶段
+# 完整往返：top20 每个算子的 H2D/kernel/D2H 分阶段
 ./run.sh run --scene pipeline --backend npu --device 7 \
-  --op add --size 32M --cpu-range 16-30 --out pipeline.json
+  --ops add,matmul,softmax --cpu-range 16-30 --out pipeline.json
 
 # 多 size 拷贝：必须给 --sizes
 ./run.sh run --scene h2d --backend ascend --device 7 \
@@ -87,7 +89,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | `host_mem` | h2d/d2h/pinned/pipeline | pinned 或 pageable |
 | `direction` | h2d/d2h/pinned | h2d 或 d2h |
 | `mode` | pinned | alloc / free / copy |
-| `stages` | pipeline | `h2d` / `kernel` / `d2h` 的 us |
+| `stages` | pipeline | 每个 top20 算子的 `h2d` / `kernel` / `d2h` us |
 | `graph_mode` | graph-layers | npu-graph / cuda-graph / eager-fallback |
 | `host_dispatch_us` | torch-ops | 单次 host 下发：Python/torch 处理 + 后端 launch API 返回 |
 | `device_span_us` | torch-ops | 单次设备 event 跨度，接近 kernel 执行 |
