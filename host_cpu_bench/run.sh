@@ -87,62 +87,102 @@ augment_hostinfo() {
 
 usage() {
   cat <<'EOF'
-usage: ./run.sh <command> [args]
+host_cpu_bench v2 — Host/设备路径对比
 
 Commands:
-  run            编译 + 绑核 + 压测，可选落盘 JSON (--out)
-  all-v2         新场景一键全跑（不含 SPEC，不含被平替的旧 launch/dispatch/operator/graph-add）
-  deps           检查 numpy/torch/ffmpeg/zstd/gzip/tar 依赖
-  report FILE    解读一份 JSON（不打相对分）
-  compare A B..  两份及以上 JSON 对比打分 + 点评
-  glossary       指标含义（初次使用）
-  list           列出压测场景
-  help           本帮助
+  run        跑单个场景，可落盘 JSON
+  all-v2     一键跑新场景集（不含 SPEC；旧 launch/graph/operator/dispatch 已移除）
+  deps       检查 numpy/torch/ffmpeg/zstd/gzip/tar
+  report     解读一份 JSON，不打相对分
+  compare    对比两份及以上 JSON
+  glossary   指标和字段含义
+  list       列出当前 C 场景
+  help       本帮助
 
 Scenes (--scene):
   speccpu | dataloader | preprocess | tokenize | agent
   numpy-compute | codec | torch-ops | graph-layers | pinned | pipeline
   h2d/d2h 只通过 --sizes 使用（多 size 包装器）
-  （旧 launch/graph/operator/dispatch 已移除；统一用 all-v2）
 
-run 通用参数:
-  --scene NAME     场景名，或用 all-v2 一键全跑
-  --backend NAME   cpu | auto | cuda | gpu | ascend | npu | ppu   (设备场景把 cpu 当 auto)
-                   xpu 暂时停用；HOST_CPU_BENCH_ENABLE_XPU=1 可恢复
-  --device N       只用这张卡 (默认 -1 = 第一张空闲卡)
-  --cpu N          绑这个逻辑核 (默认 0；-1 不绑；agent 里是 worker 起始核)
-  --iters N        计时内迭代次数 (默认 20)
-  --warmup N       计时前预热轮数 (默认 1)
-  --cpu-range A-B  新 CPU 场景显式使用的 CPU 区间（闭区间，例如 64-95）
-  --codec NAME     codec 场景：base64 | gzip | zstd | tar.gz | tar.zst | video
-  --size SIZE      codec 数据量（默认 64M；支持 K/M/G）
-  --ops LIST       numpy-compute / torch-ops 的算子列表
-  --sizes LIST     h2d/d2h/pinned 的数据量列表（默认 1K,32K,512K,32M,512M）
+常用参数及影响:
+  --scene NAME     选择场景；all-v2 用独立命令，不再用 --scene all
+  --backend NAME   cpu | auto | cuda | gpu | ascend | npu | ppu
+                   C 设备场景用 ascend/ppu/cuda；torch 场景 ARM 用 npu，PPU 用 ppu（自动映射 cuda）
+  --device N       使用哪张逻辑设备；-1=第一张空闲卡。PPU 用 CUDA_VISIBLE_DEVICES 映射时这里写 0
+  --cpu N          单线程 C 场景绑定的逻辑核；-1 不绑；agent 里是 worker 起始核
+  --cpu-range A-B  新 CPU/codec/numpy/torch 场景显式使用的 CPU 闭区间；agent 的 worker 数=区间大小
+  --iters N        计时内循环轮数，不是重复实验次数；越大越稳、越久
+  --warmup N       计时前预热轮数，不计入 seconds
+  --n --c --h --w  C 场景形状；dataloader/tokenize 里 n=文档数、h*w=每文档字节，preprocess 是 NCHW
+  --native         用 -march=native 编译 C 场景；CPU 对比两边必须同开同关
+  --sizes LIST     h2d/d2h/pinned 的数据量列表，如 1K,32K,512K,32M,512M
+  --codec NAME     codec：base64 | gzip | zstd | tar.gz | tar.zst | video
+  --size SIZE      codec 数据量，如 128M；影响耗时和带宽，不同 size 不能混比
+  --ops LIST       numpy-compute / torch-ops 的算子，如 matmul,add,softmax
+  --matrix N       numpy matmul 方阵大小
+  --elements N     numpy elementwise/reduction 元素数
+  --op NAME        pipeline 的算子：add | mul | relu
   --mode M         pinned：alloc | free | copy | both
-  --op NAME        pipeline：add | mul | relu
+  --host-mem M     pinned：pinned | pageable
   --graph-block B  graph-layers：transformer | cnn | mlp | attention
+  --batch-size N   graph-layers batch
+  --seq-len N      graph-layers 序列长度
+  --dim N          graph-layers 隐藏维
+  --heads N        graph-layers attention 头数
   --dtype D        float32 | float64
-  --n --c --h --w  形状 (默认 8 64 128 128；各场景含义见 README)
-  --native         用 -march=native 编译，并把该事实写进 JSON (对比双方要同开同关)
-  --busy-pct N     开跑前该核占用超过 N% 就告警 (默认 5)
+  --busy-pct N     压测前该核占用超过 N% 只告警（默认 5）
   --fail-if-busy   告警时退出码 3，不压测
-  --out FILE       落盘 JSON（report/compare 的输入）
-  --label NAME     JSON 里的显示名 (默认主机名)
+  --out FILE       JSON 输出路径
+  --label NAME     JSON 显示名
 
-SPEC CPU 2017 (步骤 1，仅 --scene speccpu 用):
-  --spec-root DIR  已安装的 SPEC 目录（含 bin/runcpu + shrc），或用环境变量 SPEC_CPU2017_ROOT
-  --spec-size S    test | train | ref   (默认 train 能出分；test 只验证、不给分；ref 正式分耗时数小时)
-  --spec-suite S   intspeed | fpspeed | intrate | fprate   (默认 intspeed 单核)
-  --spec-iters N   runcpu 迭代次数 (默认 3，SPEC 需 ≥3 才计算比值)
-  --spec-copies N  多拷贝数，仅 *rate 套件用 (默认 1)
-  --spec-timeout N runcpu 超时秒数 (默认 test 1800 / train 7200 / ref 21600，或 SPEC_TIMEOUT)
-  --spec-no-build  runcpu 加 --nobuild：复用已编译的 binary，跳过编译阶段
-                   (train/test 可用；ref 是 reportable run，nobuild 会被记 build error)
+all-v2 参数:
+  --backend NAME   同上；ARM 用 ascend，PPU 用 ppu
+  --device N       C 设备场景用；PPU 建议 CUDA_VISIBLE_DEVICES=物理号 + --device 0
+  --cpu-range A-B  CPU/agent/numpy/codec 使用的范围
+  --agent-range A-B agent worker 范围；通常和 cpu-range 相同
+  --link-range A-B h2d/d2h 包装器绑定的 CPU 范围；通常 2-4 个核
+  --iters N        C 场景 iters（默认 20）
+  --outdir DIR     结果目录；每个场景一个 JSON
+  --quick          缩小参数做冒烟：C iters=2、codec 16M、link 到 32M、graph 只跑 mlp
 
-Examples:
-  bash "$ROOT/run.sh" run --scene speccpu --spec-root /path/to/cpu2017 --spec-size test --label w24 --out w24-spec.json
-  ./run.sh report w24.json
-  ./run.sh compare w24.json xeon.json
+SPEC CPU 2017 (仅 --scene speccpu):
+  --spec-root DIR  SPEC 安装目录（含 bin/runcpu + shrc）
+  --spec-size S    test | train | ref；train 非官方 reportable，ref 才是官方分
+  --spec-suite S   intspeed | fpspeed | intrate | fprate
+  --spec-iters N   runcpu 迭代次数（SPEC 需 >=3）
+  --spec-copies N  仅 *rate 套件
+  --spec-timeout N 整次 runcpu 超时
+  --spec-no-build  复用已编译 binary；train/test 可用，ref reportable 不适用
+
+Examples（每个参数的影响见上方）:
+  # ARM 全场景：16-30 共 15 个逻辑核、NPU7、20 iters
+  ./run.sh all-v2 --backend ascend --device 7 \
+    --cpu-range 16-30 --agent-range 16-30 --link-range 0-3 \
+    --iters 20 --outdir bench-arm
+
+  # PPU 全场景：物理 PPU2 映射为逻辑 0，CPU 64-79，20 iters
+  CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
+    --cpu-range 64-79 --agent-range 64-79 --link-range 64-67 \
+    --iters 20 --outdir bench-ppu
+
+  # torch 单场景：只跑 add/matmul，3 iters，带 dispatch/device/sync 分步
+  ./run.sh run --scene torch-ops --backend npu --device 7 \
+    --ops add,matmul --iters 3 --cpu-range 16-30 --out torch-steps.json
+
+  # 完整往返：32M add 的 H2D/kernel/D2H 分阶段
+  ./run.sh run --scene pipeline --backend npu --device 7 \
+    --op add --size 32M --cpu-range 16-30 --out pipeline.json
+
+  # 多 size 拷贝：必须给 --sizes；不同 size 分开记，不能平均
+  ./run.sh run --scene h2d --backend ascend --device 7 \
+    --sizes 1K,32K,512K,32M,512M --cpu-range 0-3 --out h2d-sizes.json
+
+  # SPEC：test 只验证；train 出 train-size 非官方分；ref 才是官方分
+  ./run.sh run --scene speccpu --spec-root /path/cpu2017 \
+    --spec-size test --label w24 --out w24-spec-test.json
+
+  ./run.sh report torch-steps.json
+  ./run.sh compare bench-arm/torch-ops.json bench-ppu/torch-ops.json
 EOF
 }
 

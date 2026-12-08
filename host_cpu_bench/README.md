@@ -8,7 +8,7 @@
 - 新场景统一由 `./run.sh all-v2` 一键执行；
 - **旧 `launch` / `graph` / `operator` / `dispatch` 已从 CLI 和 C registry 移除**；
 - `h2d` / `d2h` 只保留多 size 包装器：必须用 `--sizes`；
-- 完整旧场景说明仅作历史参考，实际请以 `./run.sh list` 和 `./run.sh all-v2 --help` 为准。
+- 完整旧场景说明仅作历史参考，实际请以 `./run.sh list` 和 `./run.sh --help` 为准。
 
 | 类别 | 场景 | kind | 说明 |
 |---|---|---|---|
@@ -25,39 +25,109 @@
 | 设备 | `torch-ops` | `torch` | top20 算子，带 dispatch/device/sync 分步 |
 | 图 | `graph-layers` | `graph` | transformer / cnn / mlp / attention |
 
-入口：
+## 1. 常用命令
 
 ```bash
-./run.sh all-v2 --backend ascend --device 0 \
+# ARM：CPU 16-30（15 个逻辑核），NPU7，20 iters
+./run.sh all-v2 --backend ascend --device 7 \
   --cpu-range 16-30 --agent-range 16-30 --link-range 0-3 \
   --iters 20 --outdir bench-arm
 
-./run.sh all-v2 --backend ppu --device 0 \
+# PPU：物理 PPU2 映射为逻辑 0，CPU 64-79，20 iters
+CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
   --cpu-range 64-79 --agent-range 64-79 --link-range 64-67 \
   --iters 20 --outdir bench-ppu
-```
 
-PPU 使用物理卡时，推荐：
+# torch 单场景：带 dispatch/device/sync 分步
+./run.sh run --scene torch-ops --backend npu --device 7 \
+  --ops add,matmul --iters 3 --cpu-range 16-30 --out torch-steps.json
 
-```bash
-CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 ...
-```
-./run.sh compare w24-dl.json xeon-dl.json
+# 完整往返：H2D/kernel/D2H 分阶段
+./run.sh run --scene pipeline --backend npu --device 7 \
+  --op add --size 32M --cpu-range 16-30 --out pipeline.json
+
+# 多 size 拷贝：必须给 --sizes
+./run.sh run --scene h2d --backend ascend --device 7 \
+  --sizes 1K,32K,512K,32M,512M --cpu-range 0-3 --out h2d-sizes.json
+
+./run.sh report torch-steps.json
+./run.sh compare bench-arm/torch-ops.json bench-ppu/torch-ops.json
 ./run.sh glossary
-./run.sh list
 ```
 
-**分数只看完成速率**（`rate_mbs`，没有则用 `1/seconds`）。  
-`ipc` / `miss_rate` / `mhz` / `cpu_util` 只解释，不进总分。  
-**单核 CPU 总分**：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader / preprocess / tokenize）。  
-**多核 CPU 总分**：`kind=mt` 且 `cpu_util>=1.0` 的几何平均（agent），**与单核分开**，不混一个数。  
-`h2d`/`d2h`/`launch`/`operator`/`dispatch` 各自对比，不和 CPU 合成一个分。  
-跨后端比 `launch`/`operator` 时，两边 `method` 必须相同（`add` 对 `add`，`copy` 对 `copy`）；  
-`dispatch` 天生四个后端同一原语，是唯一在所有插卡机器上都能直接横比的下发指标。
+## 2. 字段说明
 
-`torch` 子命令额外测真实 torch eager 的小算子/拷贝，作为 `launch`/`operator` 里被刻意省略掉的框架开销参照（见 §2.11）。
+### 通用字段
 
-两边必须相同：`--scene`、`--n --c --h --w`、`--iters`。`--cpu` 用各自空闲物理核。  
+| 字段 | 含义 | 怎么用 |
+|---|---|---|
+| `rate_mbs` | `bytes_in / seconds / 1e6`，完成速率 MB/s | 同场景同 shape 下越大越好；points 主要按它算 |
+| `seconds` | 完成固定 iters 的墙钟，含场景内部 setup/sync | 同工作量下越小越好 |
+| `units_s` / `unit_name` | 业务单位速率：batches/s、samples/s、tokens/s、copies/s、ops/s、graphs/s | 看吞吐更直观；不同单位不能混 |
+| `bytes_in` | 计时窗口内声明的输入字节数（所有 iters 合计） | 不同场景口径不同，不是 DRAM 峰值 |
+| `checksum` | 防止循环被优化掉的校验和 | C 整数场景两边必须一致；Python 随机场景通常不同 |
+| `cpu_util` | 进程 CPU 时间 / 墙钟 | `kind=cpu` 需 >=0.2；`kind=mt` 需 >=1.0 才进总分 |
+| `ipc` | instructions / cycles | 解释项，跨 x86/ARM 不进总分 |
+| `miss_rate` | cache-misses / cache-references | 解释项；PPU 全 0 通常是 PMU 未映射 |
+| `mhz` | 实测频率 | 解释项；成绩差先看降频/governor |
+| `points` | 100 × 本机 rate / 本轮最高 rate | 100=本轮最快；换对象会变 |
+| `host_info` | CPU/内存/DIMM/NUMA/OS/governor | 跨机对比先看硬件差异 |
+| `build.native` | 是否 `-march=native` | CPU 对比两边必须同开同关 |
+| `device_check` | 设备场景空闲检查 | 无空闲卡退出 4 |
+| `idle_check.busy_pct` | 压测前绑定核非 idle 占比 | 默认 5% 只告警 |
+| `pmu` | 硬件计数状态 | unavailable 时仍可按 rate 打分 |
+
+### 场景专有字段
+
+| 字段 | 适用场景 | 含义 |
+|---|---|---|
+| `variant` | codec/numpy/torch/graph/pinned/h2d | 同一场景内的细分：codec 变体、op、size、block |
+| `op_name` | numpy/torch/pipeline | 算子名 |
+| `size_bytes` | h2d/d2h/pinned/torch | 单次数据量 |
+| `host_mem` | h2d/d2h/pinned/pipeline | pinned 或 pageable |
+| `direction` | h2d/d2h/pinned | h2d 或 d2h |
+| `mode` | pinned | alloc / free / copy |
+| `stages` | pipeline | `h2d` / `kernel` / `d2h` 的 us |
+| `graph_mode` | graph-layers | npu-graph / cuda-graph / eager-fallback |
+| `host_dispatch_us` | torch-ops | 单次 host 下发：Python/torch 处理 + 后端 launch API 返回 |
+| `device_span_us` | torch-ops | 单次设备 event 跨度，接近 kernel 执行 |
+| `sync_us` | torch-ops | 单次 synchronize 等待 |
+| `e2e_us` | torch-ops | `host_dispatch_us + sync_us` |
+| `host_dispatch_total_us` | torch-ops | N 次循环总下发 |
+| `device_loop_span_us` | torch-ops | N 次循环设备 event 跨度 |
+| `sync_total_us` | torch-ops | N 次循环后的同步等待 |
+| `e2e_total_us` | torch-ops | N 次循环总墙钟 |
+| `spec_score` | speccpu | SPEC 套件分；train 非官方，ref 才官方 |
+
+### 计分规则
+
+- **单核 CPU 总分**：`kind=cpu` 且 `cpu_util>=0.2` 的几何平均（dataloader/preprocess/tokenize）。
+- **多核 CPU 总分**：`kind=mt` 且 `cpu_util>=1.0` 的几何平均（agent）。
+- **设备/编码/计算/图场景**：各自按场景对比，不汇总成 CPU/MT 总分。
+- `method`、`host_mem`、`build.native`、`checksum` 不同会 `points=null`。
+- Python 随机场景（codec/numpy/torch/graph/pinned/pipeline）checksum 通常不同，不能把它当“性能不可比”；要按 rate/seconds 手工看。
+
+## 3. 命令参数说明
+
+完整参数解释和示例见 `./run.sh --help`。最常影响的参数：
+
+| 参数 | 影响 |
+|---|---|
+| `--backend` | C 设备场景用 ascend/ppu/cuda；torch 场景 ARM 用 npu，PPU 用 ppu（自动映射 cuda） |
+| `--device N` | 逻辑设备号；PPU 用 `CUDA_VISIBLE_DEVICES=物理号` 时这里写 0 |
+| `--cpu-range A-B` | 新 CPU 场景的 CPU 闭区间；agent 的 worker 数=区间大小 |
+| `--agent-range A-B` | agent worker 范围；通常和 cpu-range 相同 |
+| `--link-range A-B` | h2d/d2h 包装器的 CPU 范围 |
+| `--iters N` | 计时内循环轮数；越大越稳越久 |
+| `--warmup N` | 计时前预热，不计入 seconds |
+| `--sizes LIST` | h2d/d2h/pinned 数据量；不同 size 分开记 |
+| `--codec` / `--size` | codec 类型和数据量 |
+| `--ops` / `--matrix` / `--elements` | numpy/torch 算子和规模 |
+| `--op` / `--size` | pipeline 算子与数据量 |
+| `--graph-block` / `--batch-size` / `--seq-len` / `--dim` / `--heads` | graph-layers 形状 |
+| `--mode` / `--host-mem` | pinned 动作与内存类型 |
+| `--native` | C 场景 `-march=native`；CPU 对比必须同开同关 |
+| `--quick` | all-v2 冒烟：C iters=2、codec 16M、link 到 32M、graph 只跑 mlp |
 `--native` 要么两边都开，要么都不开。  
 插卡场景还要相同：`method`（真 Add / D2D 拷贝）、`host_mem`（pinned / pageable）、设备型号与驱动/SDK 版本。
 
