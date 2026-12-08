@@ -979,12 +979,31 @@ def print_report(cmp: dict, show_glossary: bool, mode: str, show_missing: bool =
                 print(f"           graph_mode={cpu.get('graph_mode')}")
             if sc.get("scene") == "pinned" and cpu.get("mode"):
                 print(f"           mode={cpu.get('mode')} direction={cpu.get('direction') or '-'}")
-            print(
-                f"           解释  ipc={ex.get('ipc')}  miss_rate={ex.get('miss_rate')}  "
-                f"mhz={ex.get('mhz')}  cpu_util={ex.get('cpu_util')}  pmu={ex.get('pmu')}"
-                f"{extra}"
-            )
+            explain = []
+            ipc_v = ex.get("ipc")
+            if ipc_v is not None and float(ipc_v or 0) > 0:
+                explain.append(f"ipc={ipc_v}")
+            miss_v = ex.get("miss_rate")
+            pmu_v = ex.get("pmu")
+            if miss_v is not None and (float(miss_v or 0) > 0 or (pmu_v and pmu_v != "unavailable")):
+                explain.append(f"miss_rate={miss_v}")
+            mhz_v = ex.get("mhz")
+            if mhz_v is not None and float(mhz_v or 0) > 0:
+                explain.append(f"mhz={mhz_v}")
+            util_v = ex.get("cpu_util")
+            if util_v is not None and float(util_v or 0) > 0:
+                explain.append(f"cpu_util={util_v}")
+            if pmu_v and pmu_v != "unavailable":
+                explain.append(f"pmu={pmu_v}")
+            if explain:
+                print("           解释  " + "  ".join(explain) + extra)
+            elif extra:
+                print("           " + extra.strip())
+        seen_comments = set()
         for line in sc.get("comments") or []:
+            if line in seen_comments:
+                continue
+            seen_comments.add(line)
             print(f"  点评: {line}")
         print()
 
