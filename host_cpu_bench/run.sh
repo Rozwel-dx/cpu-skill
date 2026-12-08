@@ -181,7 +181,8 @@ Examples（每个参数的影响见上方）:
   ./run.sh run --scene speccpu --spec-root /path/cpu2017 \
     --spec-size test --label w24 --out w24-spec-test.json
 
-  ./run.sh report torch-steps.json
+  ./run.sh report bench-arm
+  ./run.sh compare bench-arm bench-ppu
   ./run.sh compare bench-arm/torch-ops.json bench-ppu/torch-ops.json
 EOF
 }

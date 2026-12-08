@@ -52,8 +52,9 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 ./run.sh run --scene h2d --backend ascend --device 7 \
   --sizes 1K,32K,512K,32M,512M --cpu-range 0-3 --out h2d-sizes.json
 
-./run.sh report torch-steps.json
-./run.sh compare bench-arm/torch-ops.json bench-ppu/torch-ops.json
+./run.sh report bench-arm
+./run.sh compare bench-arm bench-ppu
+./run.sh compare --show-missing bench-arm bench-ppu   # 需要看缺失场景时
 ./run.sh glossary
 ```
 

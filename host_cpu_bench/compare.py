@@ -612,7 +612,11 @@ def compare(reports: list[dict]) -> dict:
         scenes.append(scene_out)
 
     totals = []
+    seen_total_labels = set()
     for rep in reports:
+        if rep["label"] in seen_total_labels:
+            continue
+        seen_total_labels.add(rep["label"])
         g = geo_mean(overall[rep["label"]])
         gm = geo_mean(overall_mt[rep["label"]])
         totals.append(
@@ -749,7 +753,7 @@ def host_info_diffs(hosts: list[tuple[str, dict]]) -> list[str]:
     return diffs
 
 
-def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
+def print_report(cmp: dict, show_glossary: bool, mode: str, show_missing: bool = False) -> None:
     if show_glossary:
         print_glossary()
     if mode == "compare":
@@ -870,7 +874,8 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
             print("  不可直接对比: " + "; ".join(sc["incompat"]))
         for cpu in sc["cpus"]:
             if cpu.get("missing"):
-                print(f"  {cpu['label']}: missing")
+                if show_missing:
+                    print(f"  {cpu['label']}: missing")
                 continue
             if cpu.get("skipped"):
                 print(f"  {cpu['label']}: skipped ({cpu.get('skip_reason')})")
@@ -967,10 +972,30 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
         print()
 
 
-def _run_files(paths: list[Path], out: Path | None, show_glossary: bool, mode: str) -> int:
+def expand_report_paths(paths: list[Path]) -> list[Path]:
+    """Expand directories to their *.json files, preserving order and deduping."""
+    out: list[Path] = []
+    seen = set()
+    for p in paths:
+        candidates = sorted(p.glob("*.json")) if p.is_dir() else [p]
+        for f in candidates:
+            key = str(f.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(f)
+    return out
+
+
+def _run_files(paths: list[Path], out: Path | None, show_glossary: bool, mode: str,
+               show_missing: bool = False) -> int:
+    paths = expand_report_paths(paths)
+    if not paths:
+        print("no JSON reports found", file=sys.stderr)
+        return 2
     reports = [load_report(x) for x in paths]
     cmp = compare(reports)
-    print_report(cmp, show_glossary=show_glossary, mode=mode)
+    print_report(cmp, show_glossary=show_glossary, mode=mode, show_missing=show_missing)
     if out:
         payload = dict(cmp)
         payload["mode"] = mode
@@ -991,23 +1016,25 @@ def main() -> int:
 
     sub.add_parser("glossary", help="指标含义（初次使用）")
 
-    pr = sub.add_parser("report", help="解读一份 JSON 报告，不打相对分")
-    pr.add_argument("report", type=Path)
+    pr = sub.add_parser("report", help="解读一份或多份 JSON；也可直接给目录")
+    pr.add_argument("report", nargs="+", type=Path, help="JSON 文件或包含 *.json 的目录")
     pr.add_argument("--out", type=Path, help="write JSON dump")
+    pr.add_argument("--show-missing", action="store_true", help="显示某机器缺失的场景（默认隐藏）")
 
-    pc = sub.add_parser("compare", help="对比两份及以上 JSON 并打分")
-    pc.add_argument("reports", nargs="+", type=Path)
+    pc = sub.add_parser("compare", help="对比两份及以上 JSON；也可直接给目录")
+    pc.add_argument("reports", nargs="+", type=Path, help="JSON 文件或包含 *.json 的目录")
     pc.add_argument("--out", type=Path, help="write compare JSON")
+    pc.add_argument("--show-missing", action="store_true", help="显示某机器缺失的场景（默认隐藏）")
 
     args = p.parse_args()
     if args.cmd == "glossary":
         print_glossary()
         return 0
     if args.cmd == "report":
-        return _run_files([args.report], args.out, False, "report")
-    if len(args.reports) < 2:
-        p.error("compare 至少需要两份 JSON，读一份请用: report FILE")
-    return _run_files(args.reports, args.out, False, "compare")
+        return _run_files(args.report, args.out, False, "report", args.show_missing)
+    if len(expand_report_paths(args.reports)) < 2:
+        p.error("compare 至少需要两份 JSON；读一份请用: report FILE|DIR")
+    return _run_files(args.reports, args.out, False, "compare", args.show_missing)
 
 
 if __name__ == "__main__":
