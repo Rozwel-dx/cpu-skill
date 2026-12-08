@@ -20,6 +20,13 @@ MT_KINDS = {"mt"}            # multi-core host scene (agent serving)
 MIN_UTIL_FOR_CPU_SCORE = 0.2
 MIN_UTIL_FOR_MT_SCORE = 1.0  # >1 core busy = real multi-core
 
+# Only these scenes have deterministic integer/byte checksums. Python scenes
+# with random inputs or floating reductions cannot use checksum as a gate.
+CHECKSUM_GATED_SCENES = {
+    "dataloader", "preprocess", "tokenize", "agent",
+    "h2d", "d2h", "launch", "operator", "dispatch", "graph",
+}
+
 GLOSSARY = [
     {
         "name": "rate_mbs",
@@ -517,7 +524,9 @@ def compare(reports: list[dict]) -> dict:
             natives = sorted(
                 {build_state(rep) for rep, r in rows if r and not r.get("skipped")}
             )
-        checksums = sorted({r.get("checksum") for r in live if r.get("checksum") is not None})
+        checksums = []
+        if scene in CHECKSUM_GATED_SCENES:
+            checksums = sorted({r.get("checksum") for r in live if r.get("checksum") is not None})
         incompat = []
         if len(methods) > 1:
             incompat.append("method 不同（%s）" % " vs ".join(methods))
@@ -642,7 +651,7 @@ def compare(reports: list[dict]) -> dict:
         "rule": "points = 100 * rate / best_rate_in_this_compare; "
         "single-core score = geometric mean of kind=cpu scenes with cpu_util>=0.2; "
         "multi-core score = geometric mean of kind=mt scenes with cpu_util>=1.0; "
-        "scenes with different method/host_mem/build.native/checksum get points=null; "
+        "scenes with different method/host_mem/build.native, or a deterministic checksum mismatch, get points=null; "
         "IPC/miss/mhz are explain-only",
         "glossary": GLOSSARY,
         "totals": totals,
