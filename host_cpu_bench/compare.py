@@ -511,6 +511,10 @@ def compare(reports: list[dict]) -> dict:
                 "device_loop_span_us": run.get("device_loop_span_us"),
                 "sync_total_us": run.get("sync_total_us"),
                 "e2e_total_us": run.get("e2e_total_us"),
+                "stages": run.get("stages"),
+                "graph_mode": run.get("graph_mode"),
+                "mode": run.get("mode"),
+                "direction": run.get("direction"),
                 "runcpu_seconds": run.get("runcpu_seconds"),
                 "spec_runcpu_rc": run.get("spec_runcpu_rc"),
                 "spec_cmd": run.get("spec_cmd"),
@@ -876,6 +880,13 @@ def print_report(cmp: dict, show_glossary: bool, mode: str) -> None:
                     f"{cpu.get('device_span_us')}  sync={cpu.get('sync_us')}  "
                     f"e2e={cpu.get('e2e_us')}"
                 )
+            if cpu.get("stages"):
+                st = " ".join(f"{s.get('name')}={float(s.get('us') or 0):.2f}us" for s in cpu["stages"])
+                print(f"           stages: {st}")
+            if sc.get("kind") == "graph" and cpu.get("graph_mode"):
+                print(f"           graph_mode={cpu.get('graph_mode')}")
+            if sc.get("scene") == "pinned" and cpu.get("mode"):
+                print(f"           mode={cpu.get('mode')} direction={cpu.get('direction') or '-'}")
             print(
                 f"           解释  ipc={ex.get('ipc')}  miss_rate={ex.get('miss_rate')}  "
                 f"mhz={ex.get('mhz')}  cpu_util={ex.get('cpu_util')}  pmu={ex.get('pmu')}"
