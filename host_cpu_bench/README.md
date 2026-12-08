@@ -1,39 +1,47 @@
 # Host CPU bench
 
-给 **x86 / ARM 服务器** 对比推理/训练里容易把加速器饿死的 Host 路径。  
-不把 IPC×频率当成绩；设备 GEMM 不作为本工具的总分。
+用于对比 x86 / ARM 服务器在推理/训练中 Host 侧路径的性能，不把 IPC×频率或设备 GEMM 当作总分。
 
-规划分五步。第 1 步 **SPEC CPU 2017** 由 `./run.sh` 检测/安装后调用 `runcpu`；第 2–5 步在本仓库 C 二进制里。`./run.sh list` 会打印 `step` 与 `kind`。
+当前版本为 v2：
 
-| 步骤 | 用例 | kind | 说明 |
+- `speccpu` 保持独立；
+- 新场景统一由 `./run.sh all-v2` 一键执行；
+- **旧 `launch` / `graph` / `operator` / `dispatch` 已从 CLI 和 C registry 移除**；
+- `h2d` / `d2h` 只保留多 size 包装器：必须用 `--sizes`；
+- 完整旧场景说明仅作历史参考，实际请以 `./run.sh list` 和 `./run.sh all-v2 --help` 为准。
+
+| 类别 | 场景 | kind | 说明 |
 |---|---|---|---|
-| 1 | `speccpu` | `spec` | 环境上已安装才跑（`source shrc && runcpu`）；没有就跳过 |
-| 2 | `dataloader` | `cpu` | 内存态 decode + pad/collate |
-| 3 | `h2d` / `d2h` | `copy` | 真实 Host↔设备拷贝 |
-| 4 | `preprocess` | `cpu` | layout + 类型转换 |
-| 4 | `launch` | `launch` | 极小 Add 的下发开销（必须是真 Add，见 §2.6） |
-| 4 | `graph` | `launch` | **图模式下发**：64 个 Add 节点 capture 一次，计时只做 graph launch + sync（§2.8b） |
-| 4 | `operator` | `operator` | **完整算子**：H2D 输入 → 设备 Add → D2H。不是把其它场景串行拼一遍 |
-| 4 | `dispatch` | `launch` | **三后端同原语的下发地板**：64 次异步 D2D 拷贝 + 1 次 sync，可直接横比 |
-| 5 | `tokenize` | `cpu` | 稳态分词（单核），serving / Agent 的 prompt encode |
-| 5 | `agent` | `mt` | **多核 serving 微观模型**：encode + 内存受限 decode + 共享权重，看吞吐随核数扩展 |
+| SPEC | `speccpu` | `spec` | 单独运行，不进 all-v2 |
+| CPU | `dataloader` | `cpu` | 内存态 decode + pad/collate |
+| CPU | `preprocess` | `cpu` | NHWC fp32 → NCHW fp16 |
+| CPU | `tokenize` | `cpu` | BPE encode |
+| CPU | `agent` | `mt` | 多核 serving 微观模型 |
+| CPU | `numpy-compute` | `compute` | matmul / elementwise / reduction |
+| CPU | `codec` | `codec` | base64 / gzip / zstd / tar.gz / video |
+| 设备 | `h2d` / `d2h` | `copy` | 多 size，必须 `--sizes` |
+| 设备 | `pinned` | `copy` | alloc / free / h2d / d2h |
+| 设备 | `pipeline` | `operator` | H2D → kernel → D2H 分阶段 |
+| 设备 | `torch-ops` | `torch` | top20 算子，带 dispatch/device/sync 分步 |
+| 图 | `graph-layers` | `graph` | transformer / cnn / mlp / attention |
 
-插卡场景走真实 `cudaMemcpy` / `aclrtMemcpy` / `hggcMemcpy` 和 Add（XPU 暂时停用）。  
-**没有空闲卡就退出码 4**，不用 CPU `memcpy` 冒充。空闲 = 计算占用 <5%、无 compute 进程、已用显存 < 容量 10%。  
-GPU：`nvidia-smi`。NPU：`npu-smi`。PPU：`ppu-smi`。
-
-> **XPU 暂时停用**：默认不探测 `xpu-smi`，`--backend xpu` 会直接报错；代码保留，设 `HOST_CPU_BENCH_ENABLE_XPU=1` 可恢复。当前的跨后端对比按 **CUDA / Ascend / PPU** 执行，`auto` / `gpu` 不再包含 XPU。
-
-入口只有 `./run.sh`。
+入口：
 
 ```bash
-./run.sh run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
-./run.sh run --scene dataloader --cpu 0 --iters 20 --label w24 --out w24-dl.json
-./run.sh run --scene h2d --backend auto --cpu 0 --iters 20 --label w24 --out w24-h2d.json
-./run.sh run --scene operator --backend auto --cpu 0 --iters 20 --label w24 --out w24-op.json
-./run.sh run --scene dispatch --backend auto --cpu 0 --iters 20 --label w24 --out w24-disp.json
-./run.sh run --scene tokenize --cpu 0 --iters 20 --label w24 --out w24-tok.json
-./run.sh report w24-dl.json
+./run.sh all-v2 --backend ascend --device 0 \
+  --cpu-range 16-30 --agent-range 16-30 --link-range 0-3 \
+  --iters 20 --outdir bench-arm
+
+./run.sh all-v2 --backend ppu --device 0 \
+  --cpu-range 64-79 --agent-range 64-79 --link-range 64-67 \
+  --iters 20 --outdir bench-ppu
+```
+
+PPU 使用物理卡时，推荐：
+
+```bash
+CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 ...
+```
 ./run.sh compare w24-dl.json xeon-dl.json
 ./run.sh glossary
 ./run.sh list

@@ -1,15 +1,14 @@
 ---
 name: cpu-performance
-description: Host CPU/device path bench for x86 vs ARM. ./run.sh run|torch|report|compare|glossary|list. CPU scenes (dataloader/preprocess/tokenize) scored single-core and agent serving micro-model scored multi-core (kind=mt); plus h2d/d2h/launch/graph/operator/dispatch on an idle CUDA/Ascend/PPU card (exit 4 if none; XPU temporarily disabled). launch/operator require the same method (real Add) on both sides; graph is 64-node Add graph replay (graph vs graph only); dispatch is the aligned async-copy dispatch floor for CUDA/Ascend/PPU. SPEC CPU 2017 step: source shrc + runcpu on an already-installed SPEC tree (ask user for the workdir; skip if absent).
+description: Host CPU/device path bench for x86 vs ARM. Use ./run.sh all-v2 for the new scene set; legacy launch/graph/operator/dispatch are removed. New scenes: dataloader/preprocess/tokenize/agent, numpy-compute/codec, h2d/d2h multi-size, pinned, pipeline, torch-ops, graph-layers. SPEC CPU 2017 remains separate.
 ---
 
 # Host CPU path bench
 
 ```bash
 cd host_cpu_bench
-./run.sh run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
+./run.sh all-v2 --backend npu --cpu-range 64-95 --agent-range 64-95 --link-range 64-67 --outdir bench-v2
 ./run.sh run --scene agent --cpu 0 --n 32 --iters 20 --label w24 --out w24-agent.json
-./run.sh torch --label w24 --out w24-torch.json      # real torch eager overhead (optional)
 
 # v2 CPU scenes (dependency check first):
 ./run.sh deps
@@ -34,12 +33,11 @@ cd host_cpu_bench
 ./run.sh glossary
 ```
 
-Scenes: speccpu (step1) · dataloader (2) · h2d/d2h (3) · preprocess/launch/graph/operator/dispatch (4) · tokenize/agent (5).
+Scenes: speccpu (separate) · dataloader/preprocess/tokenize/agent · numpy-compute/codec · h2d/d2h multi-size · pinned/pipeline · torch-ops/graph-layers. Legacy launch/graph/operator/dispatch removed.
 Score = `rate_mbs`. IPC/miss/mhz/cpu_util explain only.
 Two totals: single-core CPU (`kind=cpu`), multi-core serving (`kind=mt`, the `agent` scene).
 `agent` = concurrent serving micro-model: `--n` sessions pin to `--cpu..--cpu+n-1`, per turn encode + memory-bound decode + shared weights; sweep `--n` for scaling.
 Device scenes need an idle card (util<5%, 0 compute procs, used mem<10% capacity); otherwise exit 4.
-Cross-backend device comparison: `dispatch` is identical on CUDA/Ascend/PPU (async D2D x64 + sync); `h2d`/`d2h` compare only when `host_mem` matches; `launch`/`operator` compare only when `method=add` on both sides (PPU skips by default unless `HOST_CPU_BENCH_ADD_LIB` provider or explicit `--allow-copy-fallback`); `graph` is 64-node Add graph replay and compares only with another `graph`. XPU is temporarily disabled; set `HOST_CPU_BENCH_ENABLE_XPU=1` to re-enable.
-PPU real Add: `providers/ppu_hb_add.cu`; `run.sh` auto-builds the provider for `launch`/`operator`/`graph` (manual: `bash providers/build_ppu.sh`, then set `HOST_CPU_BENCH_ADD_LIB`).
+Cross-backend device comparison: `h2d`/`d2h` compare only when `host_mem` matches; `pipeline` compares by stage; `torch-ops` compares by op/shape; `graph-layers` compares graph vs graph. XPU is temporarily disabled; set `HOST_CPU_BENCH_ENABLE_XPU=1` to re-enable.
 Reports also carry `host_info` (CPU model/sockets/cores, DIMM size/speed, NUMA, governor) and `report`/`compare` print hardware differences before scores.
 Full text: `host_cpu_bench/README.md`.

@@ -92,7 +92,6 @@ usage: ./run.sh <command> [args]
 Commands:
   run            编译 + 绑核 + 压测，可选落盘 JSON (--out)
   all-v2         新场景一键全跑（不含 SPEC，不含被平替的旧 launch/dispatch/operator/graph-add）
-  torch          真实 torch eager 小算子/拷贝开销（CPU + 设备若在）
   deps           检查 numpy/torch/ffmpeg/zstd/gzip/tar 依赖
   report FILE    解读一份 JSON（不打相对分）
   compare A B..  两份及以上 JSON 对比打分 + 点评
@@ -101,12 +100,13 @@ Commands:
   help           本帮助
 
 Scenes (--scene):
-  speccpu | dataloader | h2d | d2h | preprocess | launch | graph | operator | dispatch | tokenize | agent
-  numpy-compute | codec | torch-ops | graph-layers | pinned | pipeline | all
-  （all = 步骤 2-5 的 10 个 C 场景；新 CPU 场景单独指定 --scene）
+  speccpu | dataloader | preprocess | tokenize | agent
+  numpy-compute | codec | torch-ops | graph-layers | pinned | pipeline
+  h2d/d2h 只通过 --sizes 使用（多 size 包装器）
+  （旧 launch/graph/operator/dispatch 已移除；统一用 all-v2）
 
 run 通用参数:
-  --scene NAME     场景名或 all
+  --scene NAME     场景名，或用 all-v2 一键全跑
   --backend NAME   cpu | auto | cuda | gpu | ascend | npu | ppu   (设备场景把 cpu 当 auto)
                    xpu 暂时停用；HOST_CPU_BENCH_ENABLE_XPU=1 可恢复
   --device N       只用这张卡 (默认 -1 = 第一张空闲卡)
@@ -124,8 +124,6 @@ run 通用参数:
   --dtype D        float32 | float64
   --n --c --h --w  形状 (默认 8 64 128 128；各场景含义见 README)
   --native         用 -march=native 编译，并把该事实写进 JSON (对比双方要同开同关)
-  --allow-copy-fallback  没有真 Add kernel 时允许 launch/operator 用 D2D 拷贝代替
-                   (JSON 记 method=copy，compare 不会把它和 method=add 混着打分)
   --busy-pct N     开跑前该核占用超过 N% 就告警 (默认 5)
   --fail-if-busy   告警时退出码 3，不压测
   --out FILE       落盘 JSON（report/compare 的输入）
@@ -141,13 +139,8 @@ SPEC CPU 2017 (步骤 1，仅 --scene speccpu 用):
   --spec-no-build  runcpu 加 --nobuild：复用已编译的 binary，跳过编译阶段
                    (train/test 可用；ref 是 reportable run，nobuild 会被记 build error)
 
-torch 参数:  --label NAME  --out FILE  --iters N
-
 Examples:
-  bash "$ROOT/run.sh" run --scene all --backend auto --cpu 0 --iters 20 --label w24 --out w24-all.json
-  bash "$ROOT/run.sh" run --scene dispatch --backend auto --cpu 0 --label w24 --out w24-dispatch.json
   bash "$ROOT/run.sh" run --scene speccpu --spec-root /path/to/cpu2017 --spec-size test --label w24 --out w24-spec.json
-  ./run.sh torch --label w24 --out w24-torch.json
   ./run.sh report w24.json
   ./run.sh compare w24.json xeon.json
 EOF
@@ -214,6 +207,20 @@ cmd_run() {
       *) EXTRA+=("$1"); shift;;
     esac
   done
+
+  case "$SCENE" in
+    launch|graph|operator|dispatch|all)
+      echo "error: --scene $SCENE 已移除；请用 all-v2 / torch-ops / graph-layers / pipeline" >&2
+      exit 2;;
+  esac
+
+  # h2d/d2h 只保留多 size 包装器；单 size 入口已移除
+  if [[ "$SCENE" == "h2d" || "$SCENE" == "d2h" ]]; then
+    if [[ -z "$SIZES" ]]; then
+      echo "error: --scene $SCENE 需要 --sizes（例如 1K,32K,512K,32M,512M）" >&2
+      exit 2
+    fi
+  fi
 
   # agent uses the explicit range as its worker set; other C scenes keep the
   # legacy single --cpu. New Python scenes consume --cpu-range directly.
@@ -552,7 +559,6 @@ fi
 case "$SUB" in
   run) cmd_run "$@";;
   all-v2) cmd_all_v2 "$@";;
-  torch) py torch_ops.py "$@";;
   deps) source_cann; py compute_bench.py --check-deps;;
   report) py compare.py report "$@";;
   compare) py compare.py compare "$@";;

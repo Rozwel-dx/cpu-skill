@@ -30,8 +30,7 @@ static uint64_t nsec_of(clockid_t id) {
 static void usage(void) {
     fputs(
         "usage: host-cpu-bench --scene NAME [options]\n"
-        "  --scene NAME       dataloader | h2d | d2h | preprocess | launch |\n"
-        "                     operator | dispatch | tokenize | agent | all\n"
+        "  --scene NAME       dataloader | h2d | d2h | preprocess | tokenize | agent\n"
         "                     (speccpu is step 1; run it through ./run.sh)\n"
         "  --backend NAME     cpu | auto | ascend/npu | cuda/gpu | ppu\n"
         "                     (default cpu; device scenes treat cpu as auto)\n"
@@ -46,13 +45,12 @@ static void usage(void) {
         "  --busy-pct N       warn if bound CPU is busier than N% before run (default 5)\n"
         "  --fail-if-busy     exit 3 when the idle check warns\n"
         "  --native           record that the binary was built with -march=native\n"
-        "  --allow-copy-fallback  allow launch/operator to use an async D2D copy\n"
-        "                     when no real Add kernel exists (method=copy)\n"
+
         "  --list             print scenes and exit\n"
         "  -v                 verbose\n"
         "\n"
         "Score is wall seconds / rate. IPC, miss_rate, mhz, cpu_util explain only.\n"
-        "h2d/d2h/launch/operator/dispatch need an idle card; otherwise exit 4.\n",
+        "h2d/d2h need an idle card; otherwise exit 4.\n",
         stdout);
 }
 
