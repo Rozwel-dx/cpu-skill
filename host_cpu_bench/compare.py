@@ -467,7 +467,7 @@ def comment_scene(scene: dict) -> list[str]:
     return notes
 
 
-def compare(reports: list[dict]) -> dict:
+def compare(reports: list[dict], include_missing: bool = False) -> dict:
     keys = []
     seen = set()
     for rep in reports:
@@ -536,6 +536,11 @@ def compare(reports: list[dict]) -> dict:
             incompat.append("build.native 不同（%s）" % " vs ".join(natives))
         if len(checksums) > 1:
             incompat.append("checksum 不同：两边执行路径/工作量不一致")
+        labels = sorted({rep["label"] for rep in reports})
+        present_labels = sorted({rep["label"] for rep, run in rows if run is not None})
+        missing_labels = sorted({rep["label"] for rep, run in rows if run is None})
+        if missing_labels:
+            incompat.append("缺少场景: " + ", ".join(missing_labels))
         comparable = not incompat
         scene_out = {
             "scene": scene,
@@ -552,13 +557,16 @@ def compare(reports: list[dict]) -> dict:
             "host_mems": host_mems,
             "comparable": comparable,
             "incompat": incompat,
+            "present_labels": present_labels,
+            "missing_labels": missing_labels,
             "cpus": [],
         }
         for rep, run in rows:
             if not run:
-                scene_out["cpus"].append(
-                    {"label": rep["label"], "missing": True, "points": None}
-                )
+                if include_missing:
+                    scene_out["cpus"].append(
+                        {"label": rep["label"], "missing": True, "points": None}
+                    )
                 continue
             rt = rate_of(run)
             points = (100.0 * rt / best) if (comparable and rt is not None and best > 0) else None
@@ -881,10 +889,10 @@ def print_report(cmp: dict, show_glossary: bool, mode: str, show_missing: bool =
         print(hdr)
         if sc.get("incompat"):
             print("  不可直接对比: " + "; ".join(sc["incompat"]))
+        if show_missing and sc.get("missing_labels"):
+            print("  missing: " + ", ".join(sc["missing_labels"]))
         for cpu in sc["cpus"]:
             if cpu.get("missing"):
-                if show_missing:
-                    print(f"  {cpu['label']}: missing")
                 continue
             if cpu.get("skipped"):
                 print(f"  {cpu['label']}: skipped ({cpu.get('skip_reason')})")
@@ -1003,7 +1011,7 @@ def _run_files(paths: list[Path], out: Path | None, show_glossary: bool, mode: s
         print("no JSON reports found", file=sys.stderr)
         return 2
     reports = [load_report(x) for x in paths]
-    cmp = compare(reports)
+    cmp = compare(reports, include_missing=show_missing)
     print_report(cmp, show_glossary=show_glossary, mode=mode, show_missing=show_missing)
     if out:
         payload = dict(cmp)
