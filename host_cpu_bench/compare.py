@@ -936,69 +936,70 @@ def print_report(cmp: dict, show_glossary: bool, mode: str, show_missing: bool =
                 tag += f" method={cpu['method']}"
             if cpu.get("host_mem"):
                 tag += f" host_mem={cpu['host_mem']}"
-            if sc.get("kind") == "spec":
-                spec_s = cpu.get("spec_score")
-                spec_tag = "" if cpu.get("spec_reportable") else "  reportable=False(train)"
-                if mode == "compare":
-                    print(
-                        f"  {cpu['label']}: points={cpu['points']}  "
-                        f"spec_score={spec_s} seconds={cpu['seconds']}{spec_tag}"
-                    )
-                else:
-                    print(
-                        f"  {cpu['label']}: spec_score={spec_s} seconds={cpu['seconds']}{spec_tag}"
-                    )
-            elif mode == "compare":
-                print(
-                    f"  {cpu['label']}: points={cpu['points']}  "
-                    f"rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}{tag}"
-                )
-            else:
-                print(
-                    f"  {cpu['label']}: rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}{tag}"
-                )
+            detail = []
             us = cpu.get("units_s")
             if sc.get("scene") == "graph":
                 it = w.get("iters") or 0
                 sec = cpu.get("seconds") or 0
                 if it:
-                    print(f"           us/graph={float(sec) * 1e6 / float(it):.2f}")
+                    detail.append(f"us/graph={float(sec) * 1e6 / float(it):.2f}")
             if sc.get("kind") in ("launch", "operator") and us:
-                print(f"           us/unit={1e6 / float(us):.2f}")
+                detail.append(f"us/unit={1e6 / float(us):.2f}")
             if sc.get("kind") == "torch" and cpu.get("host_dispatch_us") is not None:
-                print(
-                    "           steps(us): dispatch="
-                    f"{cpu.get('host_dispatch_us')}  device_span="
-                    f"{cpu.get('device_span_us')}  sync={cpu.get('sync_us')}  "
+                detail.append(
+                    "steps(us): dispatch="
+                    f"{cpu.get('host_dispatch_us')} device_span="
+                    f"{cpu.get('device_span_us')} sync={cpu.get('sync_us')} "
                     f"e2e={cpu.get('e2e_us')}"
                 )
             if cpu.get("stages"):
-                st = " ".join(f"{s.get('name')}={float(s.get('us') or 0):.2f}us" for s in cpu["stages"])
-                print(f"           stages: {st}")
+                st = " ".join(
+                    f"{s.get('name')}={float(s.get('us') or 0):.2f}us"
+                    for s in cpu["stages"]
+                )
+                detail.append(f"stages: {st}")
             if sc.get("kind") == "graph" and cpu.get("graph_mode"):
-                print(f"           graph_mode={cpu.get('graph_mode')}")
+                detail.append(f"graph_mode={cpu.get('graph_mode')}")
             if sc.get("scene") == "pinned" and cpu.get("mode"):
-                print(f"           mode={cpu.get('mode')} direction={cpu.get('direction') or '-'}")
-            explain = []
+                detail.append(f"mode={cpu.get('mode')} direction={cpu.get('direction') or '-'}")
+
             ipc_v = ex.get("ipc")
             if ipc_v is not None and float(ipc_v or 0) > 0:
-                explain.append(f"ipc={ipc_v}")
+                detail.append(f"ipc={ipc_v}")
             miss_v = ex.get("miss_rate")
             pmu_v = ex.get("pmu")
             if miss_v is not None and (float(miss_v or 0) > 0 or (pmu_v and pmu_v != "unavailable")):
-                explain.append(f"miss_rate={miss_v}")
+                detail.append(f"miss_rate={miss_v}")
             mhz_v = ex.get("mhz")
             if mhz_v is not None and float(mhz_v or 0) > 0:
-                explain.append(f"mhz={mhz_v}")
+                detail.append(f"mhz={mhz_v}")
             util_v = ex.get("cpu_util")
             if util_v is not None and float(util_v or 0) > 0:
-                explain.append(f"cpu_util={util_v}")
+                detail.append(f"cpu_util={util_v}")
             if pmu_v and pmu_v != "unavailable":
-                explain.append(f"pmu={pmu_v}")
-            if explain:
-                print("           解释  " + "  ".join(explain) + extra)
-            elif extra:
-                print("           " + extra.strip())
+                detail.append(f"pmu={pmu_v}")
+            if cpu.get("note"):
+                detail.append(cpu["note"])
+
+            if sc.get("kind") == "spec":
+                spec_s = cpu.get("spec_score")
+                spec_tag = "" if cpu.get("spec_reportable") else " reportable=False(train)"
+                base = (
+                    f"  {cpu['label']}: points={cpu['points']}  spec_score={spec_s} "
+                    f"seconds={cpu['seconds']}{spec_tag}"
+                ) if mode == "compare" else (
+                    f"  {cpu['label']}: spec_score={spec_s} seconds={cpu['seconds']}{spec_tag}"
+                )
+            elif mode == "compare":
+                base = (
+                    f"  {cpu['label']}: points={cpu['points']}  "
+                    f"rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}{tag}"
+                )
+            else:
+                base = f"  {cpu['label']}: rate_mbs={cpu['rate_mbs']} seconds={cpu['seconds']}{tag}"
+            if detail:
+                base += "  " + "  ".join(detail)
+            print(base)
         seen_comments = set()
         for line in sc.get("comments") or []:
             if line in seen_comments:
