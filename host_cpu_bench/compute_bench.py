@@ -1082,6 +1082,28 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
             return (lambda: F.scaled_dot_product_attention(q, k, v)), q.numel() * 4 * 4
         raise ValueError(f"unsupported op {op}")
 
+    # Global warmup: run the first two op/shape cases once without recording.
+    # The first measured shape otherwise pays backend/allocator/event cold-start
+    # cost, which made add:4M look slower than add:16M.
+    warm_pairs = []
+    for op in ops:
+        for spec in OP_SHAPES.get(op, [{"label": "default"}]):
+            warm_pairs.append((op, spec))
+            if len(warm_pairs) >= 2:
+                break
+        if len(warm_pairs) >= 2:
+            break
+    warm_names = []
+    for wop, wspec in warm_pairs:
+        try:
+            wfn, _ = build(wop, wspec)
+            for _ in range(3):
+                wfn()
+            sync()
+            warm_names.append(f"{wop}:{wspec.get('label', 'default')}")
+        except Exception as e:
+            log(f"torch warmup {wop}:{wspec.get('label', 'default')} failed: {e}")
+
     for op in ops:
         for spec in OP_SHAPES.get(op, [{"label": "default"}]):
             label = spec.get("label", "default")
@@ -1112,13 +1134,13 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                     ev0.record()
                 t_dispatch = time.perf_counter()
                 out = fn()
-                host_us = (time.perf_counter() - t_dispatch) * 1e6
+                host_us_single = (time.perf_counter() - t_dispatch) * 1e6
                 if ev1 is not None:
                     ev1.record()
                 t_sync = time.perf_counter()
                 sync()
                 sync_us = (time.perf_counter() - t_sync) * 1e6
-                e2e_us = host_us + sync_us
+                e2e_us = host_us_single + sync_us
                 device_span_us = None
                 if ev0 is not None and ev1 is not None:
                     device_span_us = ev0.elapsed_time(ev1) * 1000.0
@@ -1148,11 +1170,14 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                     op_name=op, dtype=args.dtype,
                     extra={"cpu_util": round(cpu_util(before, after), 3),
                            "device": backend, "shape": label,
-                           "host_dispatch_us": round(host_us, 3),
+                           "host_dispatch_us": round(dispatch_total_us / max(1, iters), 3),
+                           "host_dispatch_single_us": round(host_us_single, 3),
                            "device_span_us": None if device_span_us is None else round(device_span_us, 3),
                            "sync_us": round(sync_us, 3),
                            "e2e_us": round(e2e_us, 3),
                            "host_dispatch_total_us": round(dispatch_total_us, 3),
+                           "host_dispatch_avg_us": round(dispatch_total_us / max(1, iters), 3),
+                           "warmup_ops": ",".join(warm_names),
                            "device_loop_span_us": None if device_loop_us is None else round(device_loop_us, 3),
                            "sync_total_us": round(sync_total_us, 3),
                            "e2e_total_us": round(seconds * 1e6, 3)},

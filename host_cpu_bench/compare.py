@@ -171,9 +171,9 @@ GLOSSARY = [
     {
         "name": "host_dispatch_us",
         "role": "explain",
-        "meaning": "torch 单次算子调用从 host 进入 fn() 到 API 返回的时间。",
+        "meaning": "torch N 次循环的平均 host 下发时间；原始单次值在 host_dispatch_single_us。",
         "how": "包含 Python/torch dispatcher、参数检查、allocator/stream、后端 launch API；不含设备执行完成和 sync。",
-        "not": "不是 kernel 时间；异步后端返回时 kernel 可能还没执行。",
+        "not": "不是 kernel 时间；单次样本受冷启动影响，优先看这个平均值。",
     },
     {
         "name": "device_span_us",
@@ -591,6 +591,7 @@ def compare(reports: list[dict], include_missing: bool = False) -> dict:
                 "spec_benchmarks": len(run.get("benchmarks") or []),
                 "spec_progress": run.get("spec_progress"),
                 "host_dispatch_us": run.get("host_dispatch_us"),
+                "host_dispatch_single_us": run.get("host_dispatch_single_us"),
                 "device_span_us": run.get("device_span_us"),
                 "sync_us": run.get("sync_us"),
                 "e2e_us": run.get("e2e_us"),
