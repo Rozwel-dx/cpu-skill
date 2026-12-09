@@ -538,7 +538,7 @@ def compare(reports: list[dict], include_missing: bool = False) -> dict:
             incompat.append("checksum 不同：两边执行路径/工作量不一致")
         labels = sorted({rep["label"] for rep in reports})
         present_labels = sorted({rep["label"] for rep, run in rows if run is not None})
-        missing_labels = sorted({rep["label"] for rep, run in rows if run is None})
+        missing_labels = sorted(set(labels) - set(present_labels))
         if missing_labels:
             incompat.append("缺少场景: " + ", ".join(missing_labels))
         comparable = not incompat
