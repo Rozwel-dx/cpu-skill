@@ -186,6 +186,24 @@ def prepare_flags(root: Path) -> Path:
 to -fno-common, which breaks SPEC CPU 2017 625.x264_s.</p>
 ]]>
 </flag>
+<flag name="F-fno-unsafe-math-optimizations" class="optimization" regexp="-fno-unsafe-math-optimizations">
+<example>-fno-unsafe-math-optimizations</example>
+<![CDATA[
+<p>Disable unsafe floating-point transformations; local GCC tuning flag.</p>
+]]>
+</flag>
+<flag name="F-fno-tree-loop-vectorize" class="optimization" regexp="-fno-tree-loop-vectorize">
+<example>-fno-tree-loop-vectorize</example>
+<![CDATA[
+<p>Disable tree loop vectorization; local GCC tuning flag.</p>
+]]>
+</flag>
+<flag name="F-march-native" class="optimization" regexp="-march=native">
+<example>-march=native</example>
+<![CDATA[
+<p>Generate code for the build host's CPU; local GCC tuning flag.</p>
+]]>
+</flag>
 </flagsdescription>
 """
     if not path.is_file() or path.read_text(encoding="utf-8") != text:
