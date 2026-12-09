@@ -194,6 +194,27 @@ to -fno-common, which breaks SPEC CPU 2017 625.x264_s.</p>
     return path
 
 
+def existing_flagsurls(root: Path, cfg_name: str) -> list[str]:
+    """Keep flagsurl entries already present in the generated config.
+
+    Passing --flagsurl on the command line overrides config flagsurl values.
+    The example config may already point at a vendor/compiler flags file; dropping
+    it makes every compiler flag look unknown. Combine both files instead.
+    """
+    path = root / "config" / cfg_name
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    urls: list[str] = []
+    for line in text.splitlines():
+        m = re.match(r"\s*flagsurl\s*=\s*(\S+)", line)
+        if m:
+            raw = m.group(1)
+            urls.extend(x for x in re.split(r",", raw) if x)
+    return urls
+
+
 def prepare_config(root: Path, size: str = "train") -> str:
     cfgdir = root / "config"
     example = cfgdir / example_config_name()
@@ -473,8 +494,12 @@ def run_runcpu(
         f"--size={size}",
         f"--iterations={iters}",
         "--output_format=text,csv",
-        f"--flagsurl={shlex.quote(str(flags))}",
     ]
+    flag_urls = existing_flagsurls(root, cfg)
+    if str(flags) not in flag_urls:
+        flag_urls.append(str(flags))
+    runcpu_args.append("--flagsurl=" + ",".join(shlex.quote(x) for x in flag_urls))
+    parsed_flags = flag_urls
     if no_build:
         runcpu_args.append("--nobuild")
     if suite.endswith("rate"):
@@ -570,6 +595,7 @@ def run_runcpu(
     parsed["runcpu_log"] = str(log_path)
     parsed["cmd"] = cmd
     parsed["config"] = cfg
+    parsed["flags"] = parsed_flags
     parsed["timed_out"] = timed_out
     parsed["progress"] = _runcpu_progress(lines)
     if timed_out:
@@ -635,6 +661,7 @@ def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
         "spec_score": score,
         "spec_metric": None if not parsed else parsed.get("spec_metric"),
         "spec_config": None if not parsed else parsed.get("config"),
+        "spec_flags": None if not parsed else parsed.get("flags"),
         "spec_result": None if not parsed else parsed.get("result_txt"),
         "spec_runcpu_rc": None if not parsed else parsed.get("runcpu_rc"),
         "spec_progress": None if not parsed else parsed.get("progress"),
