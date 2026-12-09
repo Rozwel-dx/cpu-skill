@@ -578,7 +578,7 @@ def pinned_scene(args, cpus: list[int]) -> dict:
             alloc_s = time.perf_counter() - t0
             data["runs"].append(make_run(
                 "pinned", f"alloc:{label}", alloc_s, nbytes, 1, "allocs",
-                int(buf.data_ptr() & 0xffff), cpus, kind="copy",
+                0, cpus, kind="copy",
                 backend=backend, size_bytes=nbytes,
                 extra={"mode": "alloc", "host_mem": host_mem,
                        "is_pinned": bool(buf.is_pinned())},
@@ -596,33 +596,40 @@ def pinned_scene(args, cpus: list[int]) -> dict:
             ))
         if mode in ("copy", "both"):
             host = torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin_memory)
-            dev = host.to(device)
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            elif device.type == "npu":
-                torch.npu.synchronize()
+            dev = torch.empty(nbytes, dtype=torch.uint8, device=device)
+            back = torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin_memory)
+
+            def sync():
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                elif device.type == "npu":
+                    torch.npu.synchronize()
+
+            # Warm copy path once so allocator/page-fault costs are not in the
+            # measured copy, but keep buffers for the timed copy.
+            dev.copy_(host, non_blocking=True)
+            back.copy_(dev, non_blocking=True)
+            sync()
+
             t0 = time.perf_counter()
-            dev = host.to(device, non_blocking=True)
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            elif device.type == "npu":
-                torch.npu.synchronize()
+            dev.copy_(host, non_blocking=True)
+            sync()
             h2d_s = time.perf_counter() - t0
             data["runs"].append(make_run(
-                "pinned", f"h2d:{label}", h2d_s, nbytes, 1, "copies", 0,
-                cpus, kind="copy", backend=backend, size_bytes=nbytes,
+                "pinned", f"h2d:{label}", h2d_s, nbytes, 1, "copies",
+                int(back[0]) + int(back[-1]), cpus, kind="copy",
+                backend=backend, size_bytes=nbytes,
                 extra={"mode": "copy", "direction": "h2d", "host_mem": host_mem},
             ))
+
             t0 = time.perf_counter()
-            back = dev.to("cpu", non_blocking=True)
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            elif device.type == "npu":
-                torch.npu.synchronize()
+            back.copy_(dev, non_blocking=True)
+            sync()
             d2h_s = time.perf_counter() - t0
             data["runs"].append(make_run(
-                "pinned", f"d2h:{label}", d2h_s, nbytes, 1, "copies", 0,
-                cpus, kind="copy", backend=backend, size_bytes=nbytes,
+                "pinned", f"d2h:{label}", d2h_s, nbytes, 1, "copies",
+                int(back[0]) + int(back[-1]), cpus, kind="copy",
+                backend=backend, size_bytes=nbytes,
                 extra={"mode": "copy", "direction": "d2h", "host_mem": host_mem},
             ))
             del host, dev, back
@@ -757,11 +764,15 @@ def pipeline_scene(args, cpus: list[int]) -> dict:
             label = spec.get("label", "default")
             try:
                 hosts, fn, bytes_in = build_pipeline_case(torch, F, op, spec, device, dtype)
-                # warmup: weights are already resident; only activation path warms
+                # Preallocate: .to() would charge allocator/page-fault cost to
+                # the timed H2D/D2H stages and make PPU look far slower.
+                devs = [torch.empty_like(h, device=device) for h in hosts]
                 for _ in range(2):
-                    devs = [x.to(device) for x in hosts]
-                    fn(devs)
+                    for dst, src in zip(devs, hosts):
+                        dst.copy_(src, non_blocking=True)
+                    warm_out = fn(devs)
                 sync()
+                host_out = _pin_host(torch.empty(warm_out.shape, dtype=warm_out.dtype))
 
                 stages = []
 
@@ -774,11 +785,17 @@ def pipeline_scene(args, cpus: list[int]) -> dict:
                     stages.append({"name": name, "us": round(us, 3)})
                     return out
 
-                devs = timed("h2d", lambda: [x.to(device, non_blocking=True) for x in hosts])
+                timed("h2d", lambda: [
+                    dst.copy_(src, non_blocking=True)
+                    for dst, src in zip(devs, hosts)
+                ])
                 out = timed("kernel", lambda: fn(devs))
-                back = timed("d2h", lambda: out.to("cpu", non_blocking=True))
+                src = out
+                if not out.is_contiguous():
+                    src = timed("d2h_contiguous", lambda: out.contiguous())
+                timed("d2h", lambda: host_out.copy_(src, non_blocking=True))
                 total_us = sum(s["us"] for s in stages)
-                checksum = int(float(back.reshape(-1)[0]) * 1e6)
+                checksum = int(float(host_out.reshape(-1)[0]) * 1e6)
                 data["runs"].append(make_run(
                     "pipeline", f"{op}:{label}", total_us / 1e6, bytes_in, 1,
                     "ops", checksum, cpus, kind="operator", backend=backend,
@@ -879,6 +896,8 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
         for _ in range(2):
             fn(x)
         sync()
+        eager_out = fn(x).detach().clone()
+        sync()
         if device.type == "cuda":
             # CUDA graph capture requires a non-default capture stream on
             # several vendor backends (including PPU's CUDA-compatible layer).
@@ -903,12 +922,24 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
 
     # Throughput: enqueue all replays, sync once. Per-iteration sync would
     # charge graph latency plus host/runtime synchronization to every replay.
+    graph_valid = None
+    graph_max_abs_diff = None
     for _ in range(2):
         if g is not None:
             g.replay()
         else:
             out = fn(x)
     sync()
+    try:
+        if g is not None:
+            graph_max_abs_diff = float((out - eager_out).abs().max().item())
+            graph_valid = bool(torch.allclose(out, eager_out, atol=1e-4, rtol=1e-4))
+        else:
+            graph_valid = True
+            graph_max_abs_diff = 0.0
+    except Exception as e:
+        log(f"graph correctness check failed: {e}")
+        graph_valid = False
 
     before = cpu_times()
     t0 = time.perf_counter()
@@ -925,6 +956,8 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
         "graph-layers", block, seconds, 0, max(1, args.iters), "graphs", checksum,
         cpus, kind="graph", backend=device.type, extra={
             "graph_block": block, "graph_mode": graph_mode,
+            "graph_valid": graph_valid,
+            "graph_max_abs_diff": graph_max_abs_diff,
             "batch_size": bsz, "seq_len": seq, "dim": dim, "heads": heads,
             "cpu_util": round(cpu_util(before, after), 3),
             "rate_mbs": (max(1, args.iters) / seconds) if seconds else 0.0,
