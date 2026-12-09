@@ -229,6 +229,10 @@ def existing_flagsurls(root: Path, cfg_name: str) -> list[str]:
         m = re.match(r"\s*flagsurl\s*=\s*(\S+)", line)
         if m:
             raw = m.group(1)
+            # flagsurl in a config may use SPEC's $[top] macro. It is
+            # expanded by runcpu only when read from the config file, not when
+            # passed on the command line; resolve it to the actual SPEC root.
+            raw = raw.replace("$[top]", str(root)).replace("${top}", str(root))
             urls.extend(x for x in re.split(r",", raw) if x)
     return urls
 
