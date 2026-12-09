@@ -901,6 +901,15 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
         g = None
         out = fn(x)
 
+    # Throughput: enqueue all replays, sync once. Per-iteration sync would
+    # charge graph latency plus host/runtime synchronization to every replay.
+    for _ in range(2):
+        if g is not None:
+            g.replay()
+        else:
+            out = fn(x)
+    sync()
+
     before = cpu_times()
     t0 = time.perf_counter()
     for _ in range(max(1, args.iters)):
@@ -908,7 +917,7 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
             g.replay()
         else:
             out = fn(x)
-        sync()
+    sync()
     seconds = time.perf_counter() - t0
     after = cpu_times()
     checksum = int(float(out.reshape(-1)[0].item()) * 1e6)
@@ -919,6 +928,7 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
             "batch_size": bsz, "seq_len": seq, "dim": dim, "heads": heads,
             "cpu_util": round(cpu_util(before, after), 3),
             "rate_mbs": (max(1, args.iters) / seconds) if seconds else 0.0,
+            "per_graph_us": round(seconds * 1e6 / max(1, args.iters), 3),
         },
     ))
     return data

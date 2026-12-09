@@ -589,6 +589,13 @@ attention
 真实 serving 常用 CUDA/NPU graph，把每层 per-op dispatch 压成一次 replay。  
 所以需要和 `torch-ops` 的 eager 路径分开。
 
+计时方式：
+
+- 先 capture 一次；
+- 连续 enqueue N 次 replay，最后只 `sync()` 一次，测实际吞吐；
+- 不再每次 replay 后 sync，避免把 host/runtime 同步开销算进每个 graph；
+- JSON 额外记录 `per_graph_us`。
+
 ### 包含的数据
 
 | 字段 | 含义 |
