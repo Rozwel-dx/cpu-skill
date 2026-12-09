@@ -61,7 +61,9 @@ int scene_h2d(const struct scene_cfg *cfg, struct scene_result *out) {
     uint64_t iters = cfg->iters;
     for (uint64_t t = 0; t < iters; t++) {
         hb[0] = (unsigned char)t;
-        if (device_h2d(d, h, n) != 0 || device_sync() != 0) {
+        /* cudaMemcpy / aclrtMemcpy / hggcMemcpy are synchronous APIs; an
+         * extra device_sync() only adds latency, especially at 1K/32K. */
+        if (device_h2d(d, h, n) != 0) {
             device_host_free(h, pinned);
             device_free(d);
             return fail_skip(out, "H2D memcpy failed");
@@ -99,7 +101,7 @@ int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out) {
     unsigned char *hb = h;
     for (size_t i = 0; i < n; i++)
         hb[i] = (unsigned char)(i * 17u);
-    if (device_h2d(d, h, n) != 0 || device_sync() != 0) {
+    if (device_h2d(d, h, n) != 0) {
         device_host_free(h, pinned);
         device_free(d);
         return fail_skip(out, "seed H2D failed");
@@ -108,7 +110,7 @@ int scene_d2h(const struct scene_cfg *cfg, struct scene_result *out) {
     uint64_t checksum = 0;
     uint64_t iters = cfg->iters;
     for (uint64_t t = 0; t < iters; t++) {
-        if (device_d2h(h, d, n) != 0 || device_sync() != 0) {
+        if (device_d2h(h, d, n) != 0) {
             device_host_free(h, pinned);
             device_free(d);
             return fail_skip(out, "D2H memcpy failed");

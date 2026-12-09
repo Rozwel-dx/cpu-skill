@@ -396,7 +396,9 @@ sum / mean / max
 
 - 必须用 `--sizes`，单 size 入口已移除；
 - 不同 size 分开比较，不能平均；
-- PPU 512M 约 9GB/s，是已知大块短板；
+- C 版使用同步 `cudaMemcpy` / `aclrtMemcpy` / `hggcMemcpy`，拷贝返回即完成，不再额外 `device_sync()`；
+- 因此测到的是同步拷贝的完成延迟/带宽，不是异步队列峰值吞吐；
+- PPU 512M 约 6.5GB/s，是已知大块短板；
 - 这组 C 场景 checksum 一致，可比性最好。
 
 ---
