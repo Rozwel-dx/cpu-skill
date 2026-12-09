@@ -92,11 +92,12 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | `mode` | pinned | alloc / free / copy |
 | `stages` | pipeline | 每个 top20 算子的 `h2d` / `kernel` / `d2h` us |
 | `graph_mode` | graph-layers | npu-graph / cuda-graph / eager-fallback |
-| `host_dispatch_us` | torch-ops | 单次 host 下发：Python/torch 处理 + 后端 launch API 返回 |
+| `host_dispatch_us` | torch-ops | N 次循环的平均 host 下发；单次值见 `host_dispatch_single_us` |
 | `device_span_us` | torch-ops | 单次设备 event 跨度，接近 kernel 执行 |
 | `sync_us` | torch-ops | 单次 synchronize 等待 |
 | `e2e_us` | torch-ops | `host_dispatch_us + sync_us` |
 | `host_dispatch_total_us` | torch-ops | N 次循环总下发 |
+| `host_dispatch_single_us` | torch-ops | 原始单次 host 下发样本 |
 | `device_loop_span_us` | torch-ops | N 次循环设备 event 跨度 |
 | `sync_total_us` | torch-ops | N 次循环后的同步等待 |
 | `e2e_total_us` | torch-ops | N 次循环总墙钟 |

@@ -554,7 +554,7 @@ top20 算子、每个 2 个典型 shape，**只在设备上执行**：
 
 | 字段 | 含义 |
 |---|---|
-| `host_dispatch_us` | Python/torch host 处理 + 后端 launch API 返回 |
+| `host_dispatch_us` | N 次循环平均 host 下发；单次值在 `host_dispatch_single_us` |
 | `device_span_us` | 设备 event 跨度 |
 | `sync_us` | 单次 sync 等待 |
 | `e2e_us` | host_dispatch + sync |
@@ -567,7 +567,7 @@ top20 算子、每个 2 个典型 shape，**只在设备上执行**：
 ### 注意
 
 - 不含 H2D/D2H；
-- `host_dispatch_us` 不是 kernel 时间；
+- `host_dispatch_us` 是 N 次平均，不是单次冷启动样本；不是 kernel 时间；
 - 小算子 sync 占主导；
 - checksum 随机，compare 可能 null。
 
