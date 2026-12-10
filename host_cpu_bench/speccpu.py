@@ -281,7 +281,14 @@ def result_files(root: Path, suite: str, size: str) -> list[Path]:
     res = root / "result"
     if not res.is_dir():
         return []
-    files = [p for p in res.glob(f"CPU2017.*.{suite}.{size}.txt") if p.is_file()]
+    if size == "ref":
+        # SPEC names ref results CPU2017.NNN.<suite>.txt, without ".ref".
+        files = [
+            p for p in res.glob(f"CPU2017.*.{suite}.txt")
+            if p.is_file() and ".test." not in p.name and ".train." not in p.name
+        ]
+    else:
+        files = [p for p in res.glob(f"CPU2017.*.{suite}.{size}.txt") if p.is_file()]
     files.sort(key=lambda p: p.stat().st_mtime)
     return files
 
@@ -850,6 +857,8 @@ def main() -> int:
     p.add_argument("--no-build", action="store_true",
                    help="pass --nobuild to runcpu: reuse built binaries; "
                         "works for train/test, reportable ref may reject nobuild")
+    p.add_argument("--from-result", type=Path,
+                   help="parse an existing CPU2017 result .txt instead of running")
     p.add_argument("--merge", nargs=2, metavar=("SPEC_JSON", "BENCH_JSON"))
     p.add_argument("--merge-out", type=Path, default=None)
     args = p.parse_args()
@@ -898,6 +907,35 @@ def main() -> int:
 
     spec_check["suite"] = args.suite
     spec_check["size"] = args.size
+
+    if args.from_result:
+        parsed = parse_result_txt(args.from_result, args.suite)
+        parsed["reportable"] = args.size == "ref"
+        parsed["seconds"] = sum(float(b.get("seconds") or 0) for b in parsed.get("benchmarks") or [])
+        parsed["runcpu_seconds"] = None
+        parsed["runcpu_rc"] = 0
+        parsed["result_txt"] = str(args.from_result)
+        parsed["config"] = "host_cpu_bench.cfg"
+        parsed["flags"] = []
+        parsed["progress"] = None
+        reason = validate_run(parsed, args.suite, args.size)
+        rec = build_run(parsed, bool(reason), reason, args)
+        if args.out:
+            write_report(args.out, args.label, spec_check, rec)
+        print(
+            "result scene=speccpu kind=spec step=1 skipped=%d spec_score=%s "
+            "spec_metric=%s seconds=%.3f size=%s suite=%s%s"
+            % (
+                1 if reason else 0,
+                rec.get("spec_score"),
+                rec.get("spec_metric"),
+                rec.get("seconds") or 0,
+                args.size,
+                args.suite,
+                f" reason={reason}" if reason else "",
+            )
+        )
+        return 0 if not reason else 1
 
     missing = check_deps(args.suite, arch)
     if missing:
