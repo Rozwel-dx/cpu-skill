@@ -355,7 +355,7 @@ def parse_result_txt(path: Path, suite: str = "") -> dict:
             for line in lines[start : start + 30]:
                 s = line.strip()
                 if s.startswith("#"):
-                    inner = s.lstrip("#").strip()
+                    inner = s.lstrip("#; \t").strip()
                     if (
                         inner
                         and "INVALID RUN" not in inner.upper()
@@ -393,7 +393,11 @@ def validate_run(parsed: dict, suite: str, size: str) -> str:
         # A non-reportable train run can still print INVALID RUN because SPEC
         # wants a test/ref run for reportability. Ignore only those reasons;
         # real errors still make the run non-comparable.
-        reasons = [x.strip().lower() for x in parsed["invalid"].split(";") if x.strip()]
+        reasons = [
+            x.strip().lower()
+            for x in parsed["invalid"].split(";")
+            if x.strip() and any(ch.isalnum() for ch in x)
+        ]
         benign = (
             size == "train"
             and not parsed.get("reportable")
