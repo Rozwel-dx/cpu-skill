@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import sys
+import tarfile
 from pathlib import Path
 
 
@@ -1025,6 +1026,73 @@ def expand_report_paths(paths: list[Path]) -> list[Path]:
     return out
 
 
+
+def _tar_add(tar: tarfile.TarFile, path: Path, arcname: str, seen: set[str]) -> None:
+    try:
+        key = str(path.resolve())
+    except OSError:
+        return
+    if key in seen or not path.is_file():
+        return
+    seen.add(key)
+    tar.add(str(path), arcname=arcname)
+
+
+def pack_report(inputs: list[Path], out: Path) -> Path | None:
+    """Bundle report input(s) into a tar.gz.
+
+    A directory is archived as-is. A single scene JSON is archived with the
+    SPEC result/config/flag/log files referenced by that JSON (when present),
+    so a SPEC report stays self-contained.
+    """
+    seen: set[str] = set()
+    with tarfile.open(out, "w:gz") as tar:
+        for p in inputs:
+            if p.is_dir():
+                base = p.name
+                for f in sorted(p.rglob("*")):
+                    if f.is_file():
+                        _tar_add(tar, f, str(Path(base) / f.relative_to(p)), seen)
+                continue
+            if not p.is_file():
+                continue
+            _tar_add(tar, p, p.name, seen)
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            runs = data.get("runs") or []
+            if not any(r.get("scene") == "speccpu" for r in runs):
+                continue
+            root_s = (data.get("spec_check") or {}).get("root") or ""
+            root = Path(root_s) if root_s else Path()
+            for r in runs:
+                if r.get("scene") != "speccpu":
+                    continue
+                txt = r.get("spec_result") or ""
+                if txt:
+                    txtp = Path(txt)
+                    _tar_add(tar, txtp, f"spec/result/{txtp.name}", seen)
+                    for suffix in (".rsf", ".csv"):
+                        q = txtp.with_suffix(suffix)
+                        _tar_add(tar, q, f"spec/result/{q.name}", seen)
+                log = r.get("spec_runcpu_log") or ""
+                if log:
+                    lp = Path(log)
+                    _tar_add(tar, lp, f"spec/log/{lp.name}", seen)
+                cfg = r.get("spec_config") or ""
+                if cfg:
+                    cp = Path(cfg)
+                    if not cp.is_absolute():
+                        cp = root / "config" / cp
+                    _tar_add(tar, cp, f"spec/config/{cp.name}", seen)
+                for flag in r.get("spec_flags") or []:
+                    fp = Path(str(flag).replace("$[top]", str(root)))
+                    if not fp.is_absolute():
+                        fp = root / "config" / fp
+                    _tar_add(tar, fp, f"spec/config/{fp.name}", seen)
+    return out
+
 def _run_files(paths: list[Path], out: Path | None, show_glossary: bool, mode: str,
                show_missing: bool = False) -> int:
     paths = expand_report_paths(paths)
@@ -1058,6 +1126,8 @@ def main() -> int:
     pr.add_argument("report", nargs="+", type=Path, help="JSON 文件或包含 *.json 的目录")
     pr.add_argument("--out", type=Path, help="write JSON dump")
     pr.add_argument("--show-missing", action="store_true", help="显示某机器缺失的场景（默认隐藏）")
+    pr.add_argument("--pack", nargs="?", const="", default=None, metavar="TAR",
+                    help="把报告输入打包成 tar.gz；SPEC JSON 会连同其 result/config/flags/log 一起打包")
 
     pc = sub.add_parser("compare", help="对比两份及以上 JSON；也可直接给目录")
     pc.add_argument("reports", nargs="+", type=Path, help="JSON 文件或包含 *.json 的目录")
@@ -1069,7 +1139,18 @@ def main() -> int:
         print_glossary()
         return 0
     if args.cmd == "report":
-        return _run_files(args.report, args.out, False, "report", args.show_missing)
+        rc = _run_files(args.report, args.out, False, "report", args.show_missing)
+        if args.pack is not None:
+            if args.pack:
+                pack_path = Path(args.pack)
+            elif len(args.report) == 1:
+                p0 = args.report[0]
+                pack_path = Path((p0.name if p0.is_dir() else p0.stem) + "-report.tar.gz")
+            else:
+                pack_path = Path("report-bundle.tar.gz")
+            pack_report(args.report, pack_path)
+            print(f"packed {pack_path}")
+        return rc
     if len(expand_report_paths(args.reports)) < 2:
         p.error("compare 至少需要两份 JSON；读一份请用: report FILE|DIR")
     return _run_files(args.reports, args.out, False, "compare", args.show_missing)
