@@ -197,7 +197,7 @@ cmd_run() {
   local OUT="" LABEL=""
   local BUSY_PCT="" FAIL_IF_BUSY=0
   local SPEC_SIZE="train" SPEC_SUITE="intspeed" SPEC_ROOT=""
-  local SPEC_ITERS="3" SPEC_COPIES="1" SPEC_NO_BUILD=0 SPEC_TIMEOUT_ARG=""
+  local SPEC_ITERS="3" SPEC_COPIES="1" SPEC_NO_BUILD=0 SPEC_TIMEOUT_ARG="" SPEC_FROM_RESULT=""
   local EXTRA=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -240,6 +240,7 @@ cmd_run() {
       --spec-copies) SPEC_COPIES="$2"; shift 2;;
       --spec-timeout) SPEC_TIMEOUT_ARG="$2"; shift 2;;
       --spec-no-build) SPEC_NO_BUILD=1; shift;;
+      --spec-from-result) SPEC_FROM_RESULT="$2"; shift 2;;
       --list) EXTRA+=(--list); shift;;
       -h|--help)
         usage
@@ -349,6 +350,7 @@ cmd_run() {
     [[ -n "$BUSY_PCT" ]] && SPEC_ARGS+=(--busy-pct "$BUSY_PCT")
     [[ "$FAIL_IF_BUSY" == 1 ]] && SPEC_ARGS+=(--fail-if-busy)
     [[ "$SPEC_NO_BUILD" == 1 ]] && SPEC_ARGS+=(--no-build)
+    [[ -n "$SPEC_FROM_RESULT" ]] && SPEC_ARGS+=(--from-result "$SPEC_FROM_RESULT")
     [[ "$SCENE" == all ]] && SPEC_ARGS+=(--allow-skip)
     echo "cmd: python speccpu.py ${SPEC_ARGS[*]}"
     set +e
