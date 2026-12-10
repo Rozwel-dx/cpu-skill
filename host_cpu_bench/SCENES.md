@@ -68,6 +68,10 @@ SPEC 是外部标准 benchmark，不能和本仓库的微基准混成一个总�
 
 `intspeed` / `fpspeed` 是单任务速度，不是吞吐；`intrate` / `fprate` 才是吞吐。
 
+- speed：1 copy，多核用 `--spec-threads`；
+- rate：多核用 `--spec-copies`，每个 copy 通常是单线程；`--spec-copies` 默认 1；
+- `--spec-threads` 对 rate 是每个 copy 的 OpenMP 线程数，通常保持 1。
+
 ### 注意
 
 - `test` 只验证，不给分；

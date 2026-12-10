@@ -227,6 +227,10 @@ SPEC 只有 `ref` 是有效性能分：`test` 只验证能跑；`train` 是 FDO/
 | `intrate` | 整数吞吐 | `SPECrate2017_int_base` | 多 copies |
 | `fprate` | 浮点吞吐 | `SPECrate2017_fp_base` | 多 copies |
 
+- `speed`：1 copy，多核靠 `--spec-threads`；
+- `rate`：多核靠 `--spec-copies`，每个 copy 通常是单线程；`--spec-copies` 默认 1，所以默认不是吞吐测试；
+- `--spec-threads` 对 rate 是“每个 copy 的 OpenMP 线程数”，通常保持 1，避免和 copies 混淆。
+
 ### 2.2 `dataloader`（step=2，kind=cpu）
 
 **测什么：** DataLoader **worker 在 CPU 上、且数据已在内存** 的那一段：解析 length-prefixed + varint 记录 → 变长 decode → pad 成 batch 的 `input_ids` + `attention_mask`。不读磁盘、不访问设备。

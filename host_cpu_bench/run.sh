@@ -150,8 +150,8 @@ SPEC CPU 2017 (仅 --scene speccpu):
   --spec-size S    test | train | ref；test 只验证，train 无 scored ratio，ref 才是可比分
   --spec-suite S   intspeed(整数速度) | fpspeed(浮点速度) | intrate(整数吞吐) | fprate(浮点吞吐)
   --spec-iters N   runcpu 迭代次数（SPEC 需 >=3）
-  --spec-threads N OpenMP 线程数；speed 场景直接控制，JSON 记录 spec_threads/spec_omp_threads
-  --spec-copies N  仅 *rate 套件
+  --spec-threads N OpenMP 线程数；speed 用，rate 是每 copy 线程数（通常 1）
+  --spec-copies N  仅 *rate；并发 copy 数，默认 1，多核吞吐需 >1
   --spec-timeout N 整次 runcpu 超时
   --spec-no-build  复用已编译 binary；train/test 可用，ref reportable 不适用
 
