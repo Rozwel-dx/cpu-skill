@@ -101,7 +101,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | `device_loop_span_us` | torch-ops | N 次循环设备 event 跨度 |
 | `sync_total_us` | torch-ops | N 次循环后的同步等待 |
 | `e2e_total_us` | torch-ops | N 次循环总墙钟 |
-| `spec_score` | speccpu | SPEC 套件分；train 非官方，ref 才官方 |
+| `spec_score` | speccpu | SPEC 套件分；只有 ref 有可比值，train 的 ratio 为 `--` |
 
 ### 计分规则
 
@@ -154,7 +154,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | 参数 | 默认 | 含义 |
 |---|---|---|
 | `--scene NAME` | 必填 | 场景名，或 `all`（步骤 2–5：dataloader / h2d / d2h / preprocess / launch / operator / dispatch / tokenize / agent。`speccpu` 暂不纳入，需单独 `--scene speccpu`） |
-| `--spec-size` | `train` | SPEC 工作量：`test` / `train` / `ref`。`train` 用 `reportable=0`，只出 train-size 分数、不会自动追加 test/ref；`test` 只验证能跑、不给分；`ref` 是 `reportable=1` 的官方发表分（耗时数小时） |
+| `--spec-size` | `train` | SPEC 工作量：`test` / `train` / `ref`。`test` 只验证能跑、不给分；`train` 只用于 build/FDO 验证，SPEC 结果表里 ratio 是 `--`，不能当性能分；`ref` 才是可比的 SPEC 分（耗时数小时） |
 | `--spec-suite` | `intspeed` | `intspeed`（单核，默认）/ `fpspeed` / `intrate` / `fprate` |
 | `--spec-root` | 自动 | 已安装的 SPEC 工作目录（含 `bin/runcpu` 和 `shrc`）。也可用环境变量 `SPEC_CPU2017_ROOT` / `SPEC`。没找到时跳过；显式给错则退出 2 |
 | `--spec-iters` | `3` | runcpu 迭代次数；SPEC 需要 ≥3 次才算出比值 |
@@ -208,7 +208,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 
 执行等价于 `cd $SPEC && source ./shrc && runcpu --config=host_cpu_bench.cfg --action=run --tune=base --size=<size> --iterations=<iters> [--copies=N（仅 *rate）] <suite>`；脚本会从 `config/` 里的 `Example-gcc-linux-<arch>.cfg` 生成一份 `host_cpu_bench.cfg`（`reportable=1`、`ignore_errors=0`、`mean_anyway=0`，并给 `EXTRA_COPTIMIZE` 加 `-fcommon`）。
 
-默认 `--spec-size train`、`--spec-iters 3`：**SPEC 需要 ≥3 次迭代、非 test 工作量才会算出比值**。`test` 只做“能编译、能跑完”的验证，**永远不产出分数**（成功时 `skipped=1 reason=...`，退出 0；失败退出 1）。`train` 使用 `reportable=0`，**不会自动追加 test 和 refspeed(ref) run**，所以不会因为 ref 段把 7200s 超时耗尽；但 train 分数只适合和同口径 train 比，不是 SPEC 官方发表分。正式发表分用 `--spec-size ref`（`reportable=1`，整套 intspeed 往往数小时，默认超时 6h，可用 `--spec-timeout` 或 `SPEC_TIMEOUT` 调整）。
+SPEC 只有 `ref` 是有效性能分：`test` 只验证能跑；`train` 是 FDO/build 验证，SPEC 对 train 的 ratio 输出为 `--`，不能当分数。要对比请用 `--spec-size ref`（整套 intspeed 往往数小时，默认超时 6h，可用 `--spec-timeout` 或 `SPEC_TIMEOUT` 调整）。
 
 `--spec-timeout` 是**整次 `runcpu`** 的墙钟（含编译，除非 `--spec-no-build`），不是单 benchmark。超时仍会写 JSON，但 `skipped=1`、`spec_score=null`；报告会带 `spec_progress`（最后 phase/benchmark/iteration、started/completed，以及分阶段 `train=11/11 refspeed=11/19`）、`runcpu_seconds`、`spec_runcpu_rc`、`spec_cmd` 和 `spec_runcpu_log`，用于判断卡在哪一步。超时的分数不可用，`compare` 会忽略该 run；`--allow-skip` 只改退出码，不会把超时变成有效成绩。`train` 的 7200s 对 10 个 benchmark × 3 次迭代 + 编译可能偏紧，建议显式放宽或先 build 后加 `--spec-no-build`。
 
@@ -443,7 +443,7 @@ export SPEC_CPU2017_ROOT=/home/s30027115/cpu2017
 |---|---|---|
 | `kind` | `spec` / `cpu` / `mt` / `torch` / `copy` / `launch` / `operator` | 只有 `cpu` 进单核总分，`mt` 进多核总分 |
 | `step` | 规划步骤 1–5 | 与上表对应 |
-| `spec_score` | SPEC 套件分 | 只用于 `kind=spec`。train 已是有效分；ref 才是官方发表分。test / 缺项 / INVALID RUN 不给分 |
+| `spec_score` | SPEC 套件分 | 只用于 `kind=spec`。只有 ref 有可比值；train 的 ratio 为 `--`，test 只验证，缺项/INVALID RUN 不给分 |
 | `device_check` | 空闲卡探测摘要 | 插卡场景必须 `ok=true`。失败则这些场景没跑，退出码 4 |
 | `cpu_util` | 进程 CPU 时间 / 墙钟 | 接近 1 = 核在干活；`<0.2` 多半在等设备/IO，这行不当算力分 |
 | `idle_check.busy_pct` | 开跑前 1 秒，绑定核非 idle 占比（user/system/irq，不含 iowait） | 默认阈值 5%，超了告警。核上已有别人时 `rate_mbs`/`ipc` 会偏 |

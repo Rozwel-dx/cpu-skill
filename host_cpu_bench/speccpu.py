@@ -411,6 +411,11 @@ def validate_run(parsed: dict, suite: str, size: str) -> str:
             return f"invalid run: {parsed['invalid']}"
     bad = [b["name"] for b in benches if not b.get("ratio") or b["ratio"] <= 0]
     if bad:
+        if size == "train":
+            return (
+                "train workload has no scored ratios (SPEC prints '--' for train); "
+                "use --spec-size ref for a comparable SPEC score"
+            )
         return "no valid ratio for " + ", ".join(bad[:5])
     metric = parsed.get("spec_metric")
     if metric and metric != "geo_mean_ratio":
@@ -913,8 +918,8 @@ def main() -> int:
 
     timeout = resolve_timeout(args)
     if args.size == "train":
-        log("[info] train uses reportable=0: it will not auto-add test/ref runs; "
-            "the score is train-size, not a SPEC-official ref score")
+        log("[info] train is a build/FDO workload: SPEC prints '--' for train ratios; "
+            "use --size ref for a scored SPEC comparison")
     if args.size == "ref" and args.no_build:
         log("[warn] --no-build with a reportable ref run may be rejected by runcpu; "
             "build normally for ref")

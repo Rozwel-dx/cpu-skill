@@ -60,8 +60,8 @@ SPEC 是外部标准 benchmark，不能和本仓库的微基准混成一个总�
 ### 注意
 
 - `test` 只验证，不给分；
-- `train` 使用 `reportable=0`，不自动追加 ref，分数只适合同口径 train 对比；
-- `ref` 才是官方发表分；
+- `train` 是 FDO/build 验证，SPEC 结果表 ratio 为 `--`，不能当性能分；
+- `ref` 才是可比的 SPEC 性能分；
 - `--spec-no-build` 只适合 train/test，ref reportable 不适用；
 - 不进 `all-v2`。
 

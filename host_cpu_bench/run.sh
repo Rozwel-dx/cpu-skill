@@ -147,7 +147,7 @@ all-v2 参数:
 
 SPEC CPU 2017 (仅 --scene speccpu):
   --spec-root DIR  SPEC 安装目录（含 bin/runcpu + shrc）
-  --spec-size S    test | train | ref；train 非官方 reportable，ref 才是官方分
+  --spec-size S    test | train | ref；test 只验证，train 无 scored ratio，ref 才是可比分
   --spec-suite S   intspeed | fpspeed | intrate | fprate
   --spec-iters N   runcpu 迭代次数（SPEC 需 >=3）
   --spec-copies N  仅 *rate 套件
@@ -177,7 +177,7 @@ Examples（每个参数的影响见上方）:
   ./run.sh run --scene h2d --backend ascend --device 7 \
     --sizes 1K,32K,512K,32M,512M --cpu-range 0-3 --out h2d-sizes.json
 
-  # SPEC：test 只验证；train 出 train-size 非官方分；ref 才是官方分
+  # SPEC：test 只验证；train 的 ratio 为 --；ref 才是可比分
   ./run.sh run --scene speccpu --spec-root /path/cpu2017 \
     --spec-size test --label w24 --out w24-spec-test.json
 
