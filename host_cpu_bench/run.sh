@@ -148,7 +148,7 @@ all-v2 参数:
 SPEC CPU 2017 (仅 --scene speccpu):
   --spec-root DIR  SPEC 安装目录（含 bin/runcpu + shrc）
   --spec-size S    test | train | ref；test 只验证，train 无 scored ratio，ref 才是可比分
-  --spec-suite S   intspeed | fpspeed | intrate | fprate
+  --spec-suite S   intspeed(整数速度) | fpspeed(浮点速度) | intrate(整数吞吐) | fprate(浮点吞吐)
   --spec-iters N   runcpu 迭代次数（SPEC 需 >=3）
   --spec-copies N  仅 *rate 套件
   --spec-timeout N 整次 runcpu 超时

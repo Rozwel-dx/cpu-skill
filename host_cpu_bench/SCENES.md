@@ -57,6 +57,17 @@ SPEC 是外部标准 benchmark，不能和本仓库的微基准混成一个总�
 | `spec_reportable` | 是否 reportable |
 | `runcpu_seconds` | 整次 runcpu 墙钟 |
 
+### 四类 suite
+
+| suite | 类型 | 指标 | 并发 |
+|---|---|---|---|
+| `intspeed` | 整数速度 | `SPECspeed2017_int_base` | 1 copy，可用 threads |
+| `fpspeed` | 浮点速度 | `SPECspeed2017_fp_base` | 1 copy，可用 threads |
+| `intrate` | 整数吞吐 | `SPECrate2017_int_base` | 多 copies |
+| `fprate` | 浮点吞吐 | `SPECrate2017_fp_base` | 多 copies |
+
+`intspeed` / `fpspeed` 是单任务速度，不是吞吐；`intrate` / `fprate` 才是吞吐。
+
 ### 注意
 
 - `test` 只验证，不给分；

@@ -156,7 +156,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 |---|---|---|
 | `--scene NAME` | 必填 | 场景名，或 `all`（步骤 2–5：dataloader / h2d / d2h / preprocess / launch / operator / dispatch / tokenize / agent。`speccpu` 暂不纳入，需单独 `--scene speccpu`） |
 | `--spec-size` | `train` | SPEC 工作量：`test` / `train` / `ref`。`test` 只验证能跑、不给分；`train` 只用于 build/FDO 验证，SPEC 结果表里 ratio 是 `--`，不能当性能分；`ref` 才是可比的 SPEC 分（耗时数小时） |
-| `--spec-suite` | `intspeed` | `intspeed`（单核，默认）/ `fpspeed` / `intrate` / `fprate` |
+| `--spec-suite` | `intspeed` | `intspeed`（整数速度，10 benchmark，1 copy）/ `fpspeed`（浮点速度，10 benchmark，1 copy）/ `intrate`（整数吞吐，10 benchmark，多 copies）/ `fprate`（浮点吞吐，13 benchmark，多 copies） |
 | `--spec-root` | 自动 | 已安装的 SPEC 工作目录（含 `bin/runcpu` 和 `shrc`）。也可用环境变量 `SPEC_CPU2017_ROOT` / `SPEC`。没找到时跳过；显式给错则退出 2 |
 | `--spec-iters` | `3` | runcpu 迭代次数；SPEC 需要 ≥3 次才算出比值 |
 | `--spec-copies` | `1` | 仅 `*rate` 套件使用的 copies 数；`*speed` 会忽略 |
@@ -191,7 +191,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 
 ### 2.1 `speccpu`（step=1，kind=spec）
 
-**测什么：** SPEC CPU 2017 硬件基线。默认 `intspeed`（单拷贝，和本工具其它单核场景同一思路）。不与 Host 路径的 `rate_mbs` 合成总分。
+**测什么：** SPEC CPU 2017 硬件基线。默认 `intspeed`（整数速度，单 copy；可用 OpenMP threads）。不与 Host 路径的 `rate_mbs` 合成总分。
 
 **怎么测：** **只跑环境上已装好的 SPEC**，不安装、不用 ISO。你提供一个工作目录（含 `bin/runcpu` 和 `shrc`），脚本 `source shrc` 后直接 `runcpu`：
 
@@ -218,6 +218,13 @@ SPEC 只有 `ref` 是有效性能分：`test` 只验证能跑；`train` 是 FDO/
 **报什么：** `spec_score`（如 `SPECspeed2017_int_base`；没有 metric 时用各子项 ratio 的几何平均，metric 记 `geo_mean_ratio`）、各子项 `benchmarks[]`。`seconds` 是各 benchmark 运行时间之和（不含编译），`runcpu_seconds` 是整个 runcpu 墙钟（含编译），排查冷启动看后者。`kind=spec` 不进 CPU 几何平均。
 
 **形状：** `--n --c --h --w` 对 SPEC 无意义。多核吞吐改 `--spec-suite intrate --spec-copies N`。
+
+| suite | 类型 | 指标 | 并发 |
+|---|---|---|---|
+| `intspeed` | 整数速度 | `SPECspeed2017_int_base` | 1 copy，可用 threads |
+| `fpspeed` | 浮点速度 | `SPECspeed2017_fp_base` | 1 copy，可用 threads |
+| `intrate` | 整数吞吐 | `SPECrate2017_int_base` | 多 copies |
+| `fprate` | 浮点吞吐 | `SPECrate2017_fp_base` | 多 copies |
 
 ### 2.2 `dataloader`（step=2，kind=cpu）
 
