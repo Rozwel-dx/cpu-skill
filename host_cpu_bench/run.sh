@@ -150,6 +150,7 @@ SPEC CPU 2017 (仅 --scene speccpu):
   --spec-size S    test | train | ref；test 只验证，train 无 scored ratio，ref 才是可比分
   --spec-suite S   intspeed(整数速度) | fpspeed(浮点速度) | intrate(整数吞吐) | fprate(浮点吞吐)
   --spec-iters N   runcpu 迭代次数（SPEC 需 >=3）
+  --spec-threads N OpenMP 线程数；speed 场景直接控制，JSON 记录 spec_threads/spec_omp_threads
   --spec-copies N  仅 *rate 套件
   --spec-timeout N 整次 runcpu 超时
   --spec-no-build  复用已编译 binary；train/test 可用，ref reportable 不适用
@@ -198,7 +199,7 @@ cmd_run() {
   local OUT="" LABEL=""
   local BUSY_PCT="" FAIL_IF_BUSY=0
   local SPEC_SIZE="train" SPEC_SUITE="intspeed" SPEC_ROOT=""
-  local SPEC_ITERS="3" SPEC_COPIES="1" SPEC_NO_BUILD=0 SPEC_TIMEOUT_ARG="" SPEC_FROM_RESULT=""
+  local SPEC_ITERS="3" SPEC_COPIES="1" SPEC_THREADS="" SPEC_NO_BUILD=0 SPEC_TIMEOUT_ARG="" SPEC_FROM_RESULT=""
   local EXTRA=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -238,6 +239,7 @@ cmd_run() {
       --spec-suite) SPEC_SUITE="$2"; shift 2;;
       --spec-root) SPEC_ROOT="$2"; shift 2;;
       --spec-iters) SPEC_ITERS="$2"; shift 2;;
+      --spec-threads) SPEC_THREADS="$2"; shift 2;;
       --spec-copies) SPEC_COPIES="$2"; shift 2;;
       --spec-timeout) SPEC_TIMEOUT_ARG="$2"; shift 2;;
       --spec-no-build) SPEC_NO_BUILD=1; shift;;
@@ -345,6 +347,7 @@ cmd_run() {
       SPEC_JSON=$(mktemp /tmp/host-cpu-bench-spec.XXXXXX.json)
     fi
     local SPEC_ARGS=(--suite "$SPEC_SUITE" --size "$SPEC_SIZE" --iters "$SPEC_ITERS" --copies "$SPEC_COPIES" --out "$SPEC_JSON")
+    [[ -n "$SPEC_THREADS" ]] && SPEC_ARGS+=(--threads "$SPEC_THREADS")
     [[ -n "$SPEC_TIMEOUT_ARG" ]] && SPEC_ARGS+=(--timeout "$SPEC_TIMEOUT_ARG")
     [[ -n "$LABEL" ]] && SPEC_ARGS+=(--label "$LABEL")
     [[ -n "$SPEC_ROOT" ]] && SPEC_ARGS+=(--root "$SPEC_ROOT")

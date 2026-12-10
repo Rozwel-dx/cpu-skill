@@ -40,7 +40,7 @@ SPEC_ORDER_URL = "https://www.spec.org/order/"
 
 # CPU2017 ships 10 benchmarks per suite. A run with fewer rows is partial and is
 # not comparable, even if runcpu managed to print a mean.
-EXPECTED_BENCHMARKS = {"intspeed": 10, "fpspeed": 10, "intrate": 10, "fprate": 10}
+EXPECTED_BENCHMARKS = {"intspeed": 10, "fpspeed": 10, "intrate": 10, "fprate": 13}
 
 # Ref runs are much longer than test/train. --timeout / SPEC_TIMEOUT overrides.
 DEFAULT_TIMEOUT = {"test": 1800, "train": 7200, "ref": 21600}
@@ -507,6 +507,7 @@ def run_runcpu(
     copies: int,
     timeout: int,
     no_build: bool = False,
+    threads: int | None = None,
 ) -> dict:
     cfg = prepare_config(root, size)
     flags = prepare_flags(root)
@@ -521,6 +522,8 @@ def run_runcpu(
         f"--iterations={iters}",
         "--output_format=text,csv",
     ]
+    if threads:
+        runcpu_args.append(f"--threads={threads}")
     flag_urls = existing_flagsurls(root, cfg)
     if str(flags) not in flag_urls:
         flag_urls.append(str(flags))
@@ -622,6 +625,13 @@ def run_runcpu(
     parsed["cmd"] = cmd
     parsed["config"] = cfg
     parsed["flags"] = parsed_flags
+    parsed["threads_requested"] = threads
+    if suite.endswith("speed"):
+        speed_threads = sorted({b.get("threads") for b in parsed.get("benchmarks") or [] if b.get("threads")})
+        parsed["omp_threads"] = speed_threads[0] if len(speed_threads) == 1 else threads
+    else:
+        # The rate table's second column is copies, not OpenMP threads.
+        parsed["omp_threads"] = threads
     parsed["timed_out"] = timed_out
     parsed["progress"] = _runcpu_progress(lines)
     if timed_out:
@@ -688,6 +698,8 @@ def build_run(parsed: dict | None, skipped: bool, reason: str, args) -> dict:
         "spec_metric": None if not parsed else parsed.get("spec_metric"),
         "spec_config": None if not parsed else parsed.get("config"),
         "spec_flags": None if not parsed else parsed.get("flags"),
+        "spec_threads": None if not parsed else parsed.get("threads_requested"),
+        "spec_omp_threads": None if not parsed else parsed.get("omp_threads"),
         "spec_result": None if not parsed else parsed.get("result_txt"),
         "spec_runcpu_rc": None if not parsed else parsed.get("runcpu_rc"),
         "spec_progress": None if not parsed else parsed.get("progress"),
@@ -843,6 +855,8 @@ def main() -> int:
     p.add_argument("--suite", default="intspeed", choices=SUITES)
     p.add_argument("--size", default="train", choices=SIZES)
     p.add_argument("--iters", type=int, default=3)
+    p.add_argument("--threads", type=int, default=None,
+                   help="runcpu --threads N (OpenMP threads; speed suites)")
     p.add_argument("--copies", type=int, default=1)
     p.add_argument("--timeout", type=int, default=None,
                    help="runcpu timeout seconds (default: test 1800 / train 7200 / ref 21600, "
@@ -995,7 +1009,7 @@ def main() -> int:
 
     try:
         parsed = run_runcpu(
-            root, args.suite, args.size, args.iters, args.copies, timeout, args.no_build
+            root, args.suite, args.size, args.iters, args.copies, timeout, args.no_build, args.threads
         )
     except Exception as e:
         rec = build_run(None, True, f"runcpu failed: {e}", args)

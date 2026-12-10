@@ -159,6 +159,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | `--spec-suite` | `intspeed` | `intspeed`（整数速度，10 benchmark，1 copy）/ `fpspeed`（浮点速度，10 benchmark，1 copy）/ `intrate`（整数吞吐，10 benchmark，多 copies）/ `fprate`（浮点吞吐，13 benchmark，多 copies） |
 | `--spec-root` | 自动 | 已安装的 SPEC 工作目录（含 `bin/runcpu` 和 `shrc`）。也可用环境变量 `SPEC_CPU2017_ROOT` / `SPEC`。没找到时跳过；显式给错则退出 2 |
 | `--spec-iters` | `3` | runcpu 迭代次数；SPEC 需要 ≥3 次才算出比值 |
+| `--spec-threads` | 配置默认 | OpenMP 线程数；显式传 `--threads=N`，JSON 记录 `spec_threads` 和实际 `spec_omp_threads` |
 | `--spec-copies` | `1` | 仅 `*rate` 套件使用的 copies 数；`*speed` 会忽略 |
 | `--spec-timeout` | 按 size | runcpu 超时秒数：`test` 1800 / `train` 7200 / `ref` 21600；也可用 `SPEC_TIMEOUT` |
 | `--spec-no-build` | 关 | 给 runcpu 加 `--nobuild`，复用已编译 binary、跳过编译；`train`/`test` 可用；`ref` 是 reportable run，`nobuild` 会被 SPEC 记成 build error，不能这么跑 |
@@ -452,6 +453,7 @@ SPEC 只有 `ref` 是有效性能分：`test` 只验证能跑；`train` 是 FDO/
 | `kind` | `spec` / `cpu` / `mt` / `torch` / `copy` / `launch` / `operator` | 只有 `cpu` 进单核总分，`mt` 进多核总分 |
 | `step` | 规划步骤 1–5 | 与上表对应 |
 | `spec_score` | SPEC 套件分 | 只用于 `kind=spec`。只有 ref 有可比值；train 的 ratio 为 `--`，test 只验证，缺项/INVALID RUN 不给分 |
+| `spec_threads` / `spec_omp_threads` | SPEC 线程 | 请求的 `--threads` 和结果中实际 OpenMP 线程数 |
 | `device_check` | 空闲卡探测摘要 | 插卡场景必须 `ok=true`。失败则这些场景没跑，退出码 4 |
 | `cpu_util` | 进程 CPU 时间 / 墙钟 | 接近 1 = 核在干活；`<0.2` 多半在等设备/IO，这行不当算力分 |
 | `idle_check.busy_pct` | 开跑前 1 秒，绑定核非 idle 占比（user/system/irq，不含 iowait） | 默认阈值 5%，超了告警。核上已有别人时 `rate_mbs`/`ipc` 会偏 |

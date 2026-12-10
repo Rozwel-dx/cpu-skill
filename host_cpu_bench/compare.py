@@ -590,6 +590,8 @@ def compare(reports: list[dict], include_missing: bool = False) -> dict:
                     else run.get("spec_size") == "ref"
                 ),
                 "spec_benchmarks": len(run.get("benchmarks") or []),
+                "spec_threads": run.get("spec_threads"),
+                "spec_omp_threads": run.get("spec_omp_threads"),
                 "spec_progress": run.get("spec_progress"),
                 "host_dispatch_us": run.get("host_dispatch_us"),
                 "host_dispatch_single_us": run.get("host_dispatch_single_us"),
@@ -986,11 +988,13 @@ def print_report(cmp: dict, show_glossary: bool, mode: str, show_missing: bool =
             if sc.get("kind") == "spec":
                 spec_s = cpu.get("spec_score")
                 spec_tag = "" if cpu.get("spec_reportable") else " reportable=False(train)"
+                threads = cpu.get("spec_omp_threads") or cpu.get("spec_threads")
+                th_tag = f" threads={threads}" if threads else ""
                 base = (
                     f"  {cpu['label']}: points={cpu['points']}  spec_score={spec_s} "
-                    f"seconds={cpu['seconds']}{spec_tag}"
+                    f"seconds={cpu['seconds']}{th_tag}{spec_tag}"
                 ) if mode == "compare" else (
-                    f"  {cpu['label']}: spec_score={spec_s} seconds={cpu['seconds']}{spec_tag}"
+                    f"  {cpu['label']}: spec_score={spec_s} seconds={cpu['seconds']}{th_tag}{spec_tag}"
                 )
             elif mode == "compare":
                 base = (
