@@ -573,7 +573,15 @@ def run_runcpu(
         # token as a benchmark name.
         runcpu_args.append(f"--copies={copies}")
     runcpu_args.append(suite)
-    cmd = f"cd {shlex.quote(str(root))} && source ./shrc && runcpu " + " ".join(runcpu_args)
+    # 627.cam4_s is the known SPEC stack hog: with default 8MB stacks it
+    # segfaults in the test phase before ref even starts. Raise the process
+    # stack and OpenMP stack in the same shell that launches runcpu.
+    cmd = (
+        "ulimit -s unlimited 2>/dev/null || ulimit -s 262144 2>/dev/null || true; "
+        "export OMP_STACKSIZE=256M; "
+        f"cd {shlex.quote(str(root))} && source ./shrc && runcpu "
+        + " ".join(runcpu_args)
+    )
     log("+ " + cmd)
     bash = os.environ.get("SPEC_BASH") or os.environ.get("BASH") or "bash"
 

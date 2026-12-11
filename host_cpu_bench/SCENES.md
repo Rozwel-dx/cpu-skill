@@ -79,6 +79,7 @@ SPEC 是外部标准 benchmark，不能和本仓库的微基准混成一个总�
 - `ref` 才是可比的 SPEC 性能分；
 - `--spec-no-build` 只适合 train/test，ref reportable 不适用；
 - `--spec-threads N` 可显式控制 OpenMP 线程；JSON 记录 `spec_threads` 和 `spec_omp_threads`；
+- `runcpu` 前会设置 `ulimit -s unlimited`/256MB 和 `OMP_STACKSIZE=256M`，避免 `627.cam4_s` 栈溢出；
 - 不进 `all-v2`。
 
 ---
