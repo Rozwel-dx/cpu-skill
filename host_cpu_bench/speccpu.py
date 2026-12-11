@@ -192,12 +192,48 @@ to -fno-common, which breaks SPEC CPU 2017 625.x264_s.</p>
 <p>Generate code for the build host's CPU; local GCC tuning flag.</p>
 ]]>
 </flag>
+<flag name="F-fallow-argument-mismatch" class="portability" regexp="-fallow-argument-mismatch">
+<example>-fallow-argument-mismatch</example>
+<![CDATA[
+<p>Permit legacy Fortran argument type mismatches; GCC 10+ workaround for
+SPEC CPU 2017 WRF (621.wrf_s / 521.wrf_r).</p>
+]]>
+</flag>
+<flag name="F-fallow-invalid-boz" class="portability" regexp="-fallow-invalid-boz">
+<example>-fallow-invalid-boz</example>
+<![CDATA[
+<p>Permit invalid BOZ literals in legacy Fortran; GCC 10+ workaround.</p>
+]]>
+</flag>
 </flagsdescription>
 """
     if not path.is_file() or path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")
         log(f"flags {path}")
     return path
+
+
+def _add_fortran_compat(text: str) -> str:
+    """GCC 10+ needs these for legacy Fortran in WRF (621.wrf_s/521.wrf_r)."""
+    want = ["-fallow-argument-mismatch", "-fallow-invalid-boz"]
+
+    def repl(m: re.Match) -> str:
+        head, rest = m.group(1), m.group(2)
+        hash_at = rest.find("#")
+        body, comment = (rest[:hash_at], rest[hash_at:]) if hash_at >= 0 else (rest, "")
+        for flag in want:
+            if flag not in body:
+                body = body.rstrip() + " " + flag
+        if comment:
+            return head + body + " " + comment.lstrip()
+        return head + body
+
+    new, n = re.subn(r"(?m)^(\s*EXTRA_FOPTIMIZE\s*=)([^\n]*)$", repl, text)
+    if n == 0:
+        if not new.endswith("\n"):
+            new += "\n"
+        new += "EXTRA_FOPTIMIZE = " + " ".join(want) + "\n"
+    return new
 
 
 def existing_flagsurls(root: Path, cfg_name: str) -> list[str]:
@@ -250,6 +286,7 @@ def prepare_config(root: Path, size: str = "train") -> str:
     # "multiple definition of `cfgparams'". -fcommon restores the pre-GCC-10
     # behavior and is the SPEC-recommended workaround.
     text = _add_fcommon(text)
+    text = _add_fortran_compat(text)
 
     # Strict on purpose: a partial/invalid run must not produce a comparable
     # score. Deps are prechecked and a failure is reported as skipped.
