@@ -513,6 +513,12 @@ def codec_scene(args, cpus: list[int]) -> dict:
 
 
 def make_torch_device(torch, backend: str, index: int = -1):
+    if backend == "privateuseone" and not hasattr(torch, "privateuseone"):
+        raise RuntimeError(
+            "PPU torch backend is not initialized: torch.privateuseone does not exist. "
+            "Source the PPU/HGGC environment and set CUDA_VISIBLE_DEVICES to the "
+            "physical card before importing torch; verify torch.cuda.is_available() is True."
+        )
     if index >= 0 and backend != "cpu":
         return torch.device(f"{backend}:{index}")
     return torch.device(backend)
@@ -533,7 +539,7 @@ def resolve_torch_backend(torch, requested: str) -> str:
             pass
         try:
             name = torch._C._get_privateuse1_backend_name()
-            if name:
+            if name and (name != "privateuseone" or hasattr(torch, name)):
                 return name
         except Exception:
             pass
