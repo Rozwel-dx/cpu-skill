@@ -27,6 +27,28 @@
 | 设备 | `torch-ops` | `torch` | top20 设备内算子，带 dispatch/device/sync 分步 |
 | 图 | `graph-layers` | `graph` | transformer / cnn / mlp / attention |
 
+## PPU 运行前环境
+
+PPU 的 torch 是 CUDA 兼容构建，`torch.cuda.is_available()` 必须为 `True`；不要使用 `torch.device("ppu")` 或 `torch.privateuseone`。
+
+```bash
+source /path/to/ppu/set_env.sh     # 路径以实际 PPU/HGGC 安装为准
+export CUDA_VISIBLE_DEVICES=7      # 物理卡号
+python3 - <<'PY'
+import torch
+print(torch.__version__, torch.cuda.is_available(), torch.cuda.device_count())
+PY
+```
+
+必须看到：
+
+```text
+... True 1
+```
+（device_count 可以大于 1）
+
+如果看到 `No module named 'torch.privateuseone'`，说明 PPU 环境没有生效，或 `CUDA_VISIBLE_DEVICES` 在 import torch 前没有设置。
+
 ## 1. 常用命令
 
 ```bash
