@@ -172,7 +172,7 @@ GLOSSARY = [
     {
         "name": "host_dispatch_us",
         "role": "explain",
-        "meaning": "torch 多轮 N 次循环的 host 下发中位数；min/max 在 host_dispatch_min_us/host_dispatch_max_us，原始单次在 host_dispatch_single_us。",
+        "meaning": "torch 每轮 N 次下发的轮内中位数，再对多轮取中位数；min/max/p95/mean 分别记录。原始单次冷样本在 host_dispatch_single_us。",
         "how": "包含 Python/torch dispatcher、参数检查、allocator/stream、后端 launch API；不含设备执行完成和 sync。",
         "not": "不是 kernel 时间；单次样本受冷启动影响，优先看这个平均值。",
     },
@@ -597,6 +597,8 @@ def compare(reports: list[dict], include_missing: bool = False) -> dict:
                 "host_dispatch_min_us": run.get("host_dispatch_min_us"),
                 "host_dispatch_max_us": run.get("host_dispatch_max_us"),
                 "host_dispatch_samples_us": run.get("host_dispatch_samples_us"),
+                "host_dispatch_p95_us": run.get("host_dispatch_p95_us"),
+                "host_dispatch_mean_us": run.get("host_dispatch_mean_us"),
                 "host_dispatch_single_us": run.get("host_dispatch_single_us"),
                 "rate_mbs_min": run.get("rate_mbs_min"),
                 "rate_mbs_max": run.get("rate_mbs_max"),
@@ -959,7 +961,8 @@ def print_report(cmp: dict, show_glossary: bool, mode: str, show_missing: bool =
                 detail.append(
                     "steps(us): dispatch="
                     f"{cpu.get('host_dispatch_us')} "
-                    f"(min={cpu.get('host_dispatch_min_us')} max={cpu.get('host_dispatch_max_us')})"
+                    f"(min={cpu.get('host_dispatch_min_us')} max={cpu.get('host_dispatch_max_us')} "
+                    f"mean={cpu.get('host_dispatch_mean_us')} p95={cpu.get('host_dispatch_p95_us')})"
                     f" device_span={cpu.get('device_span_us')} sync={cpu.get('sync_us')} "
                     f"e2e={cpu.get('e2e_us')} repeats={cpu.get('repeats')}"
                 )

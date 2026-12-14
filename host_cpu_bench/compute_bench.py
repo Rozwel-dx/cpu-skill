@@ -1158,10 +1158,12 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                     ev_loop0, ev_loop1 = make_event(), make_event()
                     if ev_loop0 is not None:
                         ev_loop0.record()
+                    per_iter = []
                     t0 = time.perf_counter()
                     for _ in range(iters):
+                        t_call = time.perf_counter()
                         out = fn()
-                    dispatch_total_us = (time.perf_counter() - t0) * 1e6
+                        per_iter.append((time.perf_counter() - t_call) * 1e6)
                     if ev_loop1 is not None:
                         ev_loop1.record()
                     t_after_dispatch = time.perf_counter()
@@ -1171,16 +1173,20 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                     device_loop_us = None
                     if ev_loop0 is not None and ev_loop1 is not None:
                         device_loop_us = ev_loop0.elapsed_time(ev_loop1) * 1000.0
+                    ordered = sorted(per_iter)
+                    p95 = ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))]
                     rounds.append({
-                        "dispatch_avg_us": dispatch_total_us / max(1, iters),
-                        "dispatch_total_us": dispatch_total_us,
+                        "dispatch_median_us": statistics.median(per_iter),
+                        "dispatch_mean_us": statistics.mean(per_iter),
+                        "dispatch_p95_us": p95,
+                        "dispatch_total_us": sum(per_iter),
                         "seconds": seconds,
                         "rate_mbs": (bytes_in * iters / 1e6) / seconds if seconds else 0.0,
                         "sync_total_us": sync_total_us,
                         "device_loop_us": device_loop_us,
                     })
                 after = cpu_times()
-                dispatch_samples = [x["dispatch_avg_us"] for x in rounds]
+                dispatch_samples = [x["dispatch_median_us"] for x in rounds]
                 seconds_samples = [x["seconds"] for x in rounds]
                 rate_samples = [x["rate_mbs"] for x in rounds]
                 sync_samples = [x["sync_total_us"] for x in rounds]
@@ -1207,7 +1213,11 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                            "host_dispatch_total_us": round(dispatch_total_us, 3),
                            "host_dispatch_total_min_us": round(min(x["dispatch_total_us"] for x in rounds), 3),
                            "host_dispatch_total_max_us": round(max(x["dispatch_total_us"] for x in rounds), 3),
-                           "host_dispatch_avg_us": round(statistics.median(dispatch_samples), 3),
+                           "host_dispatch_avg_us": round(statistics.mean(dispatch_samples), 3),
+                           "host_dispatch_mean_us": round(statistics.mean(dispatch_samples), 3),
+                           "host_dispatch_round_mean_us": [round(x["dispatch_mean_us"], 3) for x in rounds],
+                           "host_dispatch_round_p95_us": [round(x["dispatch_p95_us"], 3) for x in rounds],
+                           "host_dispatch_p95_us": round(statistics.median([x["dispatch_p95_us"] for x in rounds]), 3),
                            "warmup_ops": ",".join(warm_names),
                            "device_loop_span_us": None if device_loop_us is None else round(device_loop_us, 3),
                            "device_loop_span_min_us": round(min(device_samples), 3) if device_samples else None,

@@ -571,7 +571,7 @@ top20 算子、每个 2 个典型 shape，**只在设备上执行**：
 
 | 字段 | 含义 |
 |---|---|
-| `host_dispatch_us` | 多轮 N 次循环的 host 下发中位数；min/max 在 `host_dispatch_min_us` / `host_dispatch_max_us` |
+| `host_dispatch_us` | 每轮 N 次下发的轮内中位数，再多轮取中位数；min/max/mean/p95 另记 |
 | `device_span_us` | 设备 event 跨度 |
 | `sync_us` | 单次 sync 等待 |
 | `e2e_us` | host_dispatch + sync |
@@ -584,9 +584,9 @@ top20 算子、每个 2 个典型 shape，**只在设备上执行**：
 ### 注意
 
 - 不含 H2D/D2H；
-- `host_dispatch_us` 是多轮中位数，不是单次冷启动样本；不是 kernel 时间；
+- `host_dispatch_us` 是“轮内中位数 + 轮间中位数”，不是单次冷启动样本；不是 kernel 时间；
 - 小算子 sync 占主导；
-- `repeats` 默认 3；`host_dispatch_samples_us` 保留每轮样本。
+- `repeats` 默认 3；`host_dispatch_samples_us` 保留每轮的轮内中位数；`host_dispatch_round_mean_us`/`round_p95_us` 保留每轮均值/p95。
 - checksum 随机，compare 可能 null。
 
 ---
