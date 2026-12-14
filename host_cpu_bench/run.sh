@@ -112,6 +112,7 @@ Scenes (--scene):
   --cpu N          单线程 C 场景绑定的逻辑核；-1 不绑；agent 里是 worker 起始核
   --cpu-range A-B  新 CPU/codec/numpy/torch 场景显式使用的 CPU 闭区间；agent 的 worker 数=区间大小
   --iters N        计时内循环轮数，不是重复实验次数；越大越稳、越久
+  --repeats N      torch-ops 独立测量轮数；结果取中位数，并记录 min/max
   --warmup N       计时前预热轮数，不计入 seconds
   --n --c --h --w  C 场景形状；dataloader/tokenize 里 n=文档数、h*w=每文档字节，preprocess 是 NCHW
   --native         用 -march=native 编译 C 场景；CPU 对比两边必须同开同关
@@ -194,7 +195,7 @@ cmd_run() {
   local N=8 C=64 H=128 W=128 MARCH=""
   local CPU_RANGE="" CODEC="base64" CSIZE="64M" COPS="" GRAPH_BLOCK="transformer" DTYPE="float32"
   local VIDEO_SIZE="1280x720" VIDEO_SECONDS="2"
-  local BATCH_SIZE="1" SEQ_LEN="512" DIM="1024" HEADS="8" MODE="both" OP="" HOST_MEM="pinned"
+  local BATCH_SIZE="1" SEQ_LEN="512" DIM="1024" HEADS="8" MODE="both" OP="" HOST_MEM="pinned" TORCH_REPEATS="3"
   local SIZES="" DEVICE="-1" ITERS_EXPLICIT=0
   local OUT="" LABEL=""
   local BUSY_PCT="" FAIL_IF_BUSY=0
@@ -220,6 +221,7 @@ cmd_run() {
       --heads) HEADS="$2"; shift 2;;
       --dtype) DTYPE="$2"; shift 2;;
       --iters) ITERS="$2"; ITERS_EXPLICIT=1; shift 2;;
+      --repeats) TORCH_REPEATS="$2"; shift 2;;
       --warmup) WARMUP="$2"; shift 2;;
       --n) N="$2"; shift 2;;
       --c) C="$2"; shift 2;;
@@ -316,7 +318,7 @@ cmd_run() {
       [[ -n "$COPS" ]] && P_ARGS+=(--ops "$COPS")
       [[ -n "$GRAPH_BLOCK" ]] && P_ARGS+=(--graph-block "$GRAPH_BLOCK")
       [[ -z "$SIZES" ]] && SIZES="1K,32K,512K,32M,512M"
-      P_ARGS+=(--sizes "$SIZES" --mode "$MODE")
+      P_ARGS+=(--sizes "$SIZES" --mode "$MODE" --repeats "$TORCH_REPEATS")
       P_ARGS+=(--op "$OP" --host-mem "$HOST_MEM")
       P_ARGS+=(--video-size "$VIDEO_SIZE" --video-seconds "$VIDEO_SECONDS"
                 --batch-size "$BATCH_SIZE" --seq-len "$SEQ_LEN" --dim "$DIM" --heads "$HEADS")
@@ -506,7 +508,7 @@ EOF
   fi
 
   local SIZES="1K,32K,512K,32M,512M" CODEC_SIZE="128M"
-  local TORCH_ITERS="3" NUMPY_ITERS="3" NUMPY_MATRIX="2048" NUMPY_ELEMS="16777216"
+  local TORCH_ITERS="3" TORCH_REPEATS="3" NUMPY_ITERS="3" NUMPY_MATRIX="2048" NUMPY_ELEMS="16777216"
   local GRAPH_BLOCKS="transformer cnn mlp attention"
   if [[ "$QUICK" == 1 ]]; then
     SIZES="1K,32K,512K,32M"; CODEC_SIZE="16M"
@@ -563,7 +565,7 @@ EOF
 
   # real top-20 ops and graph blocks
   run_one torch-ops bash "$ROOT/run.sh" run --scene torch-ops --backend "$PY_BACKEND" \
-    --cpu-range "$CPU_RANGE" --iters "$TORCH_ITERS" --device "$DEVICE" --out "$OUTDIR/torch-ops.json"
+    --cpu-range "$CPU_RANGE" --iters "$TORCH_ITERS" --repeats "$TORCH_REPEATS" --device "$DEVICE" --out "$OUTDIR/torch-ops.json"
   local blk
   for blk in $GRAPH_BLOCKS; do
     run_one "graph-$blk" bash "$ROOT/run.sh" run --scene graph-layers --backend "$PY_BACKEND" \

@@ -24,6 +24,7 @@ except ImportError:  # Windows
     resource = None
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -1152,23 +1153,42 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                     device_span_us = ev0.elapsed_time(ev1) * 1000.0
 
                 before = cpu_times()
-                ev_loop0, ev_loop1 = make_event(), make_event()
-                if ev_loop0 is not None:
-                    ev_loop0.record()
-                t0 = time.perf_counter()
-                for _ in range(iters):
-                    out = fn()
-                dispatch_total_us = (time.perf_counter() - t0) * 1e6
-                if ev_loop1 is not None:
-                    ev_loop1.record()
-                t_after_dispatch = time.perf_counter()
-                sync()
-                seconds = time.perf_counter() - t0
-                sync_total_us = (time.perf_counter() - t_after_dispatch) * 1e6
+                rounds = []
+                for _round in range(max(1, args.repeats)):
+                    ev_loop0, ev_loop1 = make_event(), make_event()
+                    if ev_loop0 is not None:
+                        ev_loop0.record()
+                    t0 = time.perf_counter()
+                    for _ in range(iters):
+                        out = fn()
+                    dispatch_total_us = (time.perf_counter() - t0) * 1e6
+                    if ev_loop1 is not None:
+                        ev_loop1.record()
+                    t_after_dispatch = time.perf_counter()
+                    sync()
+                    seconds = time.perf_counter() - t0
+                    sync_total_us = (time.perf_counter() - t_after_dispatch) * 1e6
+                    device_loop_us = None
+                    if ev_loop0 is not None and ev_loop1 is not None:
+                        device_loop_us = ev_loop0.elapsed_time(ev_loop1) * 1000.0
+                    rounds.append({
+                        "dispatch_avg_us": dispatch_total_us / max(1, iters),
+                        "dispatch_total_us": dispatch_total_us,
+                        "seconds": seconds,
+                        "rate_mbs": (bytes_in * iters / 1e6) / seconds if seconds else 0.0,
+                        "sync_total_us": sync_total_us,
+                        "device_loop_us": device_loop_us,
+                    })
                 after = cpu_times()
-                device_loop_us = None
-                if ev_loop0 is not None and ev_loop1 is not None:
-                    device_loop_us = ev_loop0.elapsed_time(ev_loop1) * 1000.0
+                dispatch_samples = [x["dispatch_avg_us"] for x in rounds]
+                seconds_samples = [x["seconds"] for x in rounds]
+                rate_samples = [x["rate_mbs"] for x in rounds]
+                sync_samples = [x["sync_total_us"] for x in rounds]
+                device_samples = [x["device_loop_us"] for x in rounds if x["device_loop_us"] is not None]
+                seconds = statistics.median(seconds_samples)
+                dispatch_total_us = statistics.median([x["dispatch_total_us"] for x in rounds])
+                sync_total_us = statistics.median(sync_samples)
+                device_loop_us = statistics.median(device_samples) if device_samples else None
                 checksum = int(float(out.reshape(-1)[0].item()) * 1e6)
                 rec = make_run(
                     "torch-ops", f"{op}:{label}", seconds, bytes_in * iters, iters,
@@ -1176,17 +1196,30 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                     op_name=op, dtype=args.dtype,
                     extra={"cpu_util": round(cpu_util(before, after), 3),
                            "device": backend, "shape": label,
-                           "host_dispatch_us": round(dispatch_total_us / max(1, iters), 3),
+                           "host_dispatch_us": round(statistics.median(dispatch_samples), 3),
+                           "host_dispatch_min_us": round(min(dispatch_samples), 3),
+                           "host_dispatch_max_us": round(max(dispatch_samples), 3),
+                           "host_dispatch_samples_us": [round(x, 3) for x in dispatch_samples],
                            "host_dispatch_single_us": round(host_us_single, 3),
                            "device_span_us": None if device_span_us is None else round(device_span_us, 3),
                            "sync_us": round(sync_us, 3),
                            "e2e_us": round(e2e_us, 3),
                            "host_dispatch_total_us": round(dispatch_total_us, 3),
-                           "host_dispatch_avg_us": round(dispatch_total_us / max(1, iters), 3),
+                           "host_dispatch_total_min_us": round(min(x["dispatch_total_us"] for x in rounds), 3),
+                           "host_dispatch_total_max_us": round(max(x["dispatch_total_us"] for x in rounds), 3),
+                           "host_dispatch_avg_us": round(statistics.median(dispatch_samples), 3),
                            "warmup_ops": ",".join(warm_names),
                            "device_loop_span_us": None if device_loop_us is None else round(device_loop_us, 3),
+                           "device_loop_span_min_us": round(min(device_samples), 3) if device_samples else None,
+                           "device_loop_span_max_us": round(max(device_samples), 3) if device_samples else None,
                            "sync_total_us": round(sync_total_us, 3),
-                           "e2e_total_us": round(seconds * 1e6, 3)},
+                           "sync_total_min_us": round(min(sync_samples), 3),
+                           "sync_total_max_us": round(max(sync_samples), 3),
+                           "e2e_total_us": round(seconds * 1e6, 3),
+                           "rate_mbs_median": round(statistics.median(rate_samples), 3),
+                           "rate_mbs_min": round(min(rate_samples), 3),
+                           "rate_mbs_max": round(max(rate_samples), 3),
+                           "repeats": max(1, args.repeats)},
                 )
                 rec["iters"] = iters
                 data["runs"].append(rec)
@@ -1237,6 +1270,8 @@ def main(argv=None) -> int:
     p.add_argument("--label", default="")
     p.add_argument("--out", type=Path, default=None)
     p.add_argument("--iters", type=int, default=3)
+    p.add_argument("--repeats", type=int, default=3,
+                   help="torch-ops: independent measurement rounds; report median/min/max")
     p.add_argument("--size", default="64M")
     p.add_argument("--codec", default="base64")
     p.add_argument("--sizes", default="1K,32K,512K,32M,512M")

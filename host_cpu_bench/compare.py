@@ -172,7 +172,7 @@ GLOSSARY = [
     {
         "name": "host_dispatch_us",
         "role": "explain",
-        "meaning": "torch N 次循环的平均 host 下发时间；原始单次值在 host_dispatch_single_us。",
+        "meaning": "torch 多轮 N 次循环的 host 下发中位数；min/max 在 host_dispatch_min_us/host_dispatch_max_us，原始单次在 host_dispatch_single_us。",
         "how": "包含 Python/torch dispatcher、参数检查、allocator/stream、后端 launch API；不含设备执行完成和 sync。",
         "not": "不是 kernel 时间；单次样本受冷启动影响，优先看这个平均值。",
     },
@@ -594,7 +594,13 @@ def compare(reports: list[dict], include_missing: bool = False) -> dict:
                 "spec_omp_threads": run.get("spec_omp_threads"),
                 "spec_progress": run.get("spec_progress"),
                 "host_dispatch_us": run.get("host_dispatch_us"),
+                "host_dispatch_min_us": run.get("host_dispatch_min_us"),
+                "host_dispatch_max_us": run.get("host_dispatch_max_us"),
+                "host_dispatch_samples_us": run.get("host_dispatch_samples_us"),
                 "host_dispatch_single_us": run.get("host_dispatch_single_us"),
+                "rate_mbs_min": run.get("rate_mbs_min"),
+                "rate_mbs_max": run.get("rate_mbs_max"),
+                "repeats": run.get("repeats"),
                 "device_span_us": run.get("device_span_us"),
                 "sync_us": run.get("sync_us"),
                 "e2e_us": run.get("e2e_us"),
@@ -952,9 +958,10 @@ def print_report(cmp: dict, show_glossary: bool, mode: str, show_missing: bool =
             if sc.get("kind") == "torch" and cpu.get("host_dispatch_us") is not None:
                 detail.append(
                     "steps(us): dispatch="
-                    f"{cpu.get('host_dispatch_us')} device_span="
-                    f"{cpu.get('device_span_us')} sync={cpu.get('sync_us')} "
-                    f"e2e={cpu.get('e2e_us')}"
+                    f"{cpu.get('host_dispatch_us')} "
+                    f"(min={cpu.get('host_dispatch_min_us')} max={cpu.get('host_dispatch_max_us')})"
+                    f" device_span={cpu.get('device_span_us')} sync={cpu.get('sync_us')} "
+                    f"e2e={cpu.get('e2e_us')} repeats={cpu.get('repeats')}"
                 )
             if cpu.get("stages"):
                 st = " ".join(
