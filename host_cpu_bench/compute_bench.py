@@ -89,6 +89,32 @@ SMALL_OP_SHAPES = {
 }
 
 
+# Keep the H2D/kernel/D2H pipeline at its original two shapes per op: the
+# expanded five-shape matrix is for torch-ops / small-ops only.
+PIPELINE_SHAPES = {
+    "matmul": [{"n": 1024, "label": "1024"}, {"n": 2048, "label": "2048"}],
+    "add": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "mul": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "relu": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "gelu": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "sigmoid": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "tanh": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "dropout": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
+    "softmax": [{"batch": 32, "dim": 4096, "label": "32x4096"}, {"batch": 8, "dim": 8192, "label": "8x8192"}],
+    "layer_norm": [{"batch": 32, "dim": 4096, "label": "32x4096"}, {"batch": 8, "dim": 8192, "label": "8x8192"}],
+    "batch_norm": [{"batch": 8, "ch": 64, "hw": 32, "label": "8x64x32x32"}],
+    "conv2d": [{"batch": 1, "in_ch": 3, "hw": 224, "out_ch": 64, "label": "1x3x224x224"}, {"batch": 1, "in_ch": 64, "hw": 56, "out_ch": 64, "label": "1x64x56x56"}],
+    "max_pool2d": [{"batch": 1, "ch": 64, "hw": 112, "label": "1x64x112x112"}],
+    "avg_pool2d": [{"batch": 1, "ch": 64, "hw": 112, "label": "1x64x112x112"}],
+    "embedding": [{"seq": 32, "dim": 1024, "label": "32x1024"}, {"seq": 8, "dim": 1024, "label": "8x1024"}],
+    "cat": [{"dim": 2048, "label": "2048"}],
+    "transpose": [{"dim": 2048, "label": "2048"}, {"dim": 4096, "label": "4096"}],
+    "reshape": [{"dim": 2048, "label": "2048"}, {"dim": 4096, "label": "4096"}],
+    "index_select": [{"rows": 100000, "cols": 64, "label": "100k x 64"}],
+    "scaled_dot_product_attention": [{"batch": 1, "heads": 8, "seq": 512, "dim": 64, "label": "1x8x512x64"}],
+}
+
+
 def log(msg: str) -> None:
     print(f"[compute] {msg}", flush=True)
 
@@ -789,7 +815,7 @@ def pipeline_scene(args, cpus: list[int]) -> dict:
             torch.cuda.synchronize()
 
     for op in ops:
-        for spec in OP_SHAPES.get(op, [{"label": "default"}]):
+        for spec in PIPELINE_SHAPES.get(op, [{"label": "default"}]):
             label = spec.get("label", "default")
             try:
                 hosts, fn, bytes_in = build_pipeline_case(torch, F, op, spec, device, dtype)
