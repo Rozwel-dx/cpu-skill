@@ -548,7 +548,7 @@ Host → Device → Host
 
 ### 做了什么
 
-top20 算子、每个 2 个典型 shape，**只在设备上执行**：
+top20 算子、每个 5 个典型 shape（共 100 个 op/shape），**只在设备上执行**：
 
 ```text
 输入已经在 device
@@ -588,6 +588,21 @@ top20 算子、每个 2 个典型 shape，**只在设备上执行**：
 - 小算子 sync 占主导；
 - `repeats` 默认 3；`host_dispatch_samples_us` 保留每轮的轮内中位数；`host_dispatch_round_mean_us`/`round_p95_us` 保留每轮均值/p95。
 - checksum 随机，compare 可能 null。
+
+### 11.1 small-ops（CPU 小 shape 场景）
+
+top20 算子、每个 5 个小 shape（共 100 个 op/shape），**强制 CPU 单线程**，用于观察 Python/torch 调用和小 tensor 的 host 侧延迟。
+
+```bash
+./run.sh run --scene small-ops --backend cpu --cpu-range 16 --iters 50 --repeats 3 --out small-ops.json
+```
+
+- 不初始化 NPU/PPU，不占卡；ARM/x86 CPU 均可运行。
+- 输入已经分配到 CPU，`host_dispatch_us` 包含 **Python/torch 调度 + CPU 小算子执行**。
+- 计时仍采用：轮内对每次 `fn()` 的 CPU 时间取中位数，多轮再取中位数；记录 min/max/p95/mean。
+- `bytes_in` / `rate_mbs` 来自各算子声明的逻辑字节数，和 `torch-ops` 不能直接混比。
+- `measure_mode=cpu_sync`、`cpu_mode=true` 标识该场景不是设备下发。
+- 小 shape 集合：matmul 32–512；add/mul/relu/gelu/sigmoid/tanh/dropout 1K–256K；softmax/layer_norm 1x128–32x2048；conv2d/pool/embedding/attention 等见 `SMALL_OP_SHAPES`。
 
 ---
 

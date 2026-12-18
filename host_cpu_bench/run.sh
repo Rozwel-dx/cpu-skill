@@ -101,7 +101,7 @@ Commands:
 
 Scenes (--scene):
   speccpu | dataloader | preprocess | tokenize | agent
-  numpy-compute | codec | torch-ops | graph-layers | pinned | pipeline
+  numpy-compute | codec | torch-ops | small-ops | graph-layers | pinned | pipeline
   h2d/d2h 只通过 --sizes 使用（多 size 包装器）
 
 常用参数及影响:
@@ -299,7 +299,7 @@ cmd_run() {
   fi
 
   case "$SCENE" in
-    numpy-compute|codec|torch-ops|graph-layers|pinned|pipeline)
+    numpy-compute|codec|torch-ops|small-ops|graph-layers|pinned|pipeline)
       source_cann
       if [[ -z "$CPU_RANGE" ]]; then
         if [[ "$CPU" != -1 ]]; then
@@ -459,7 +459,7 @@ cmd_run() {
 
 cmd_all_v2() {
   local BACKEND="auto" CPU_RANGE="0-31" AGENT_RANGE="" LINK_RANGE="0-3"
-  local ITERS="20" OUTDIR="" DEVICE="-1" QUICK=0
+  local ITERS="20" TORCH_REPEATS="3" OUTDIR="" DEVICE="-1" QUICK=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --backend) BACKEND="$2"; shift 2;;
@@ -467,6 +467,7 @@ cmd_all_v2() {
       --agent-range) AGENT_RANGE="$2"; shift 2;;
       --link-range) LINK_RANGE="$2"; shift 2;;
       --iters) ITERS="$2"; shift 2;;
+      --repeats) TORCH_REPEATS="$2"; shift 2;;
       --outdir) OUTDIR="$2"; shift 2;;
       --device) DEVICE="$2"; shift 2;;
       --quick) QUICK=1; shift;;
@@ -480,7 +481,7 @@ all-v2: run the new scene set (no SPEC, no replaced legacy launch/dispatch/opera
       --link-range 64-67 --outdir bench-ppu
 
 Options: --backend auto|ascend|npu|ppu  --cpu-range  --agent-range  --link-range
-         --iters N  --outdir DIR  --device N  --quick
+         --iters N  --repeats N  --outdir DIR  --device N  --quick
 EOF
         exit 0;;
       *) echo "unknown all-v2 option: $1" >&2; exit 2;;
@@ -508,7 +509,7 @@ EOF
   fi
 
   local SIZES="1K,32K,512K,32M,512M" CODEC_SIZE="128M"
-  local TORCH_ITERS="3" TORCH_REPEATS="3" NUMPY_ITERS="3" NUMPY_MATRIX="2048" NUMPY_ELEMS="16777216"
+  local TORCH_ITERS="3" NUMPY_ITERS="3" NUMPY_MATRIX="2048" NUMPY_ELEMS="16777216"
   local GRAPH_BLOCKS="transformer cnn mlp attention"
   if [[ "$QUICK" == 1 ]]; then
     SIZES="1K,32K,512K,32M"; CODEC_SIZE="16M"
@@ -551,6 +552,13 @@ EOF
   run_one numpy bash "$ROOT/run.sh" run --scene numpy-compute --cpu-range "$CPU_RANGE" \
     --ops matmul,add,mul,exp,tanh,sum --matrix "$NUMPY_MATRIX" --elements "$NUMPY_ELEMS" \
     --iters "$NUMPY_ITERS" --device "$DEVICE" --out "$OUTDIR/numpy.json"
+
+  # Small-shape CPU-only scene: Python/torch dispatch + small tensor latency.
+  local SMALL_ITERS=50
+  [[ "$QUICK" == 1 ]] && SMALL_ITERS=10
+  run_one small-ops bash "$ROOT/run.sh" run --scene small-ops --backend cpu \
+    --cpu-range "$CPU_START" --iters "$SMALL_ITERS" --repeats "$TORCH_REPEATS" \
+    --out "$OUTDIR/small-ops.json"
 
   run_one codec-base64 bash "$ROOT/run.sh" run --scene codec --codec base64 --size "$CODEC_SIZE" \
     --cpu-range "$CPU_RANGE" --iters 1 --device "$DEVICE" --out "$OUTDIR/codec-base64.json"

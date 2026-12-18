@@ -5,6 +5,7 @@ New v2 scenes:
   numpy-compute : NumPy matmul / elementwise / reduction (optional numpy)
   codec         : base64, gzip, zstd, tar.gz; video requires ffmpeg
   torch-ops     : top-20 torch ops (optional torch)
+  small-ops     : top-20 tiny CPU shapes (forced CPU, single thread)
   graph-layers  : distinct model-block graph replay (optional torch)
 
 Dependencies are checked, not installed. Missing deps produce a skipped JSON
@@ -39,33 +40,53 @@ TOP20 = [
     "reshape", "index_select", "scaled_dot_product_attention",
 ]
 
-# (at least) two representative shapes per op; each becomes a separate run.
+# Realistic medium/large shapes for device dispatch measurement: five per op.
 OP_SHAPES = {
-    "matmul": [{"n": 1024, "label": "1024"}, {"n": 2048, "label": "2048"}],
-    "add": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
-    "mul": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
-    "relu": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
-    "gelu": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
-    "sigmoid": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
-    "tanh": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
-    "dropout": [{"elems": 4 * 1024 * 1024, "label": "4M"}, {"elems": 16 * 1024 * 1024, "label": "16M"}],
-    "softmax": [{"batch": 32, "dim": 4096, "label": "32x4096"}, {"batch": 8, "dim": 8192, "label": "8x8192"}],
-    "layer_norm": [{"batch": 32, "dim": 4096, "label": "32x4096"}, {"batch": 8, "dim": 8192, "label": "8x8192"}],
-    "batch_norm": [{"batch": 8, "ch": 64, "hw": 32, "label": "8x64x32x32"}],
-    "conv2d": [
-        {"batch": 1, "in_ch": 3, "hw": 224, "out_ch": 64, "label": "1x3x224x224"},
-        {"batch": 1, "in_ch": 64, "hw": 56, "out_ch": 64, "label": "1x64x56x56"},
-    ],
-    "max_pool2d": [{"batch": 1, "ch": 64, "hw": 112, "label": "1x64x112x112"}],
-    "avg_pool2d": [{"batch": 1, "ch": 64, "hw": 112, "label": "1x64x112x112"}],
-    "embedding": [{"seq": 32, "dim": 1024, "label": "32x1024"}, {"seq": 8, "dim": 1024, "label": "8x1024"}],
-    "cat": [{"dim": 2048, "label": "2048"}],
-    "transpose": [{"dim": 2048, "label": "2048"}, {"dim": 4096, "label": "4096"}],
-    "reshape": [{"dim": 2048, "label": "2048"}, {"dim": 4096, "label": "4096"}],
-    "index_select": [{"rows": 100000, "cols": 64, "label": "100k x 64"}],
-    "scaled_dot_product_attention": [{"batch": 1, "heads": 8, "seq": 512, "dim": 64, "label": "1x8x512x64"}],
+    "matmul": [{"n": n, "label": str(n)} for n in (256, 512, 1024, 1536, 2048)],
+    "add": [{"elems": n, "label": f"{n // 1048576}M"} for n in (1048576, 4194304, 8388608, 16777216, 33554432)],
+    "mul": [{"elems": n, "label": f"{n // 1048576}M"} for n in (1048576, 4194304, 8388608, 16777216, 33554432)],
+    "relu": [{"elems": n, "label": f"{n // 1048576}M"} for n in (1048576, 4194304, 8388608, 16777216, 33554432)],
+    "gelu": [{"elems": n, "label": f"{n // 1048576}M"} for n in (1048576, 4194304, 8388608, 16777216, 33554432)],
+    "sigmoid": [{"elems": n, "label": f"{n // 1048576}M"} for n in (1048576, 4194304, 8388608, 16777216, 33554432)],
+    "tanh": [{"elems": n, "label": f"{n // 1048576}M"} for n in (1048576, 4194304, 8388608, 16777216, 33554432)],
+    "dropout": [{"elems": n, "label": f"{n // 1048576}M"} for n in (1048576, 4194304, 8388608, 16777216, 33554432)],
+    "softmax": [{"batch": b, "dim": d, "label": f"{b}x{d}"} for b, d in ((1, 512), (8, 1024), (32, 2048), (32, 4096), (8, 8192))],
+    "layer_norm": [{"batch": b, "dim": d, "label": f"{b}x{d}"} for b, d in ((1, 512), (8, 1024), (32, 2048), (32, 4096), (8, 8192))],
+    "batch_norm": [{"batch": b, "ch": c, "hw": h, "label": f"{b}x{c}x{h}x{h}"} for b, c, h in ((1, 3, 224), (1, 16, 112), (8, 32, 56), (8, 64, 32), (2, 128, 28))],
+    "conv2d": [{"batch": 1, "in_ch": ic, "hw": h, "out_ch": oc, "label": f"1x{ic}x{h}x{h}->{oc}"} for ic, h, oc in ((3, 224, 64), (16, 224, 64), (64, 112, 64), (64, 56, 128), (256, 28, 256))],
+    "max_pool2d": [{"batch": b, "ch": c, "hw": h, "label": f"{b}x{c}x{h}x{h}"} for b, c, h in ((1, 16, 224), (1, 64, 112), (1, 64, 56), (4, 64, 56), (8, 64, 32))],
+    "avg_pool2d": [{"batch": b, "ch": c, "hw": h, "label": f"{b}x{c}x{h}x{h}"} for b, c, h in ((1, 16, 224), (1, 64, 112), (1, 64, 56), (4, 64, 56), (8, 64, 32))],
+    "embedding": [{"seq": s, "dim": d, "label": f"{s}x{d}"} for s, d in ((1, 1024), (8, 1024), (32, 1024), (8, 2048), (32, 2048))],
+    "cat": [{"dim": d, "label": str(d)} for d in (512, 1024, 1536, 2048, 4096)],
+    "transpose": [{"dim": d, "label": str(d)} for d in (512, 1024, 1536, 2048, 4096)],
+    "reshape": [{"dim": d, "label": str(d)} for d in (512, 1024, 1536, 2048, 4096)],
+    "index_select": [{"rows": r, "cols": c, "label": f"{r // 1000}k x {c}"} for r, c in ((1000, 64), (10000, 64), (100000, 64), (100000, 128), (500000, 64))],
+    "scaled_dot_product_attention": [{"batch": b, "heads": h, "seq": s, "dim": d, "label": f"{b}x{h}x{s}x{d}"} for b, h, s, d in ((1, 4, 64, 32), (1, 8, 128, 64), (1, 8, 256, 64), (1, 8, 512, 64), (4, 8, 512, 64))],
 }
 
+# Small tensor shapes: CPU latency / Python-dispatch regime. Also five per op.
+SMALL_OP_SHAPES = {
+    "matmul": [{"n": n, "label": str(n)} for n in (32, 64, 128, 256, 512)],
+    "add": [{"elems": n, "label": lab} for n, lab in ((1024, "1K"), (4096, "4K"), (16384, "16K"), (65536, "64K"), (262144, "256K"))],
+    "mul": [{"elems": n, "label": lab} for n, lab in ((1024, "1K"), (4096, "4K"), (16384, "16K"), (65536, "64K"), (262144, "256K"))],
+    "relu": [{"elems": n, "label": lab} for n, lab in ((1024, "1K"), (4096, "4K"), (16384, "16K"), (65536, "64K"), (262144, "256K"))],
+    "gelu": [{"elems": n, "label": lab} for n, lab in ((1024, "1K"), (4096, "4K"), (16384, "16K"), (65536, "64K"), (262144, "256K"))],
+    "sigmoid": [{"elems": n, "label": lab} for n, lab in ((1024, "1K"), (4096, "4K"), (16384, "16K"), (65536, "64K"), (262144, "256K"))],
+    "tanh": [{"elems": n, "label": lab} for n, lab in ((1024, "1K"), (4096, "4K"), (16384, "16K"), (65536, "64K"), (262144, "256K"))],
+    "dropout": [{"elems": n, "label": lab} for n, lab in ((1024, "1K"), (4096, "4K"), (16384, "16K"), (65536, "64K"), (262144, "256K"))],
+    "softmax": [{"batch": b, "dim": d, "label": f"{b}x{d}"} for b, d in ((1, 128), (4, 256), (8, 512), (16, 1024), (32, 2048))],
+    "layer_norm": [{"batch": b, "dim": d, "label": f"{b}x{d}"} for b, d in ((1, 128), (4, 256), (8, 512), (16, 1024), (32, 2048))],
+    "batch_norm": [{"batch": b, "ch": c, "hw": h, "label": f"{b}x{c}x{h}x{h}"} for b, c, h in ((1, 8, 8), (1, 16, 16), (2, 32, 16), (4, 64, 28), (8, 64, 32))],
+    "conv2d": [{"batch": 1, "in_ch": ic, "hw": h, "out_ch": oc, "label": f"1x{ic}x{h}x{h}->{oc}"} for ic, h, oc in ((3, 32, 16), (3, 64, 32), (16, 56, 32), (32, 32, 64), (64, 28, 64))],
+    "max_pool2d": [{"batch": b, "ch": c, "hw": h, "label": f"{b}x{c}x{h}x{h}"} for b, c, h in ((1, 8, 32), (1, 32, 32), (1, 64, 56), (4, 64, 56), (8, 64, 64))],
+    "avg_pool2d": [{"batch": b, "ch": c, "hw": h, "label": f"{b}x{c}x{h}x{h}"} for b, c, h in ((1, 8, 32), (1, 32, 32), (1, 64, 56), (4, 64, 56), (8, 64, 64))],
+    "embedding": [{"seq": s, "dim": d, "label": f"{s}x{d}"} for s, d in ((1, 256), (4, 512), (16, 512), (32, 1024), (64, 1024))],
+    "cat": [{"dim": d, "label": str(d)} for d in (32, 64, 128, 256, 512)],
+    "transpose": [{"dim": d, "label": str(d)} for d in (32, 64, 128, 256, 512)],
+    "reshape": [{"dim": d, "label": str(d)} for d in (32, 64, 128, 256, 512)],
+    "index_select": [{"rows": r, "cols": c, "label": f"{r}x{c}"} for r, c in ((128, 32), (1024, 64), (4096, 64), (16384, 128), (65536, 256))],
+    "scaled_dot_product_attention": [{"batch": b, "heads": h, "seq": s, "dim": d, "label": f"{b}x{h}x{s}x{d}"} for b, h, s, d in ((1, 2, 8, 16), (1, 4, 16, 32), (1, 4, 32, 64), (1, 8, 64, 64), (2, 8, 128, 64))],
+}
 
 
 def log(msg: str) -> None:
@@ -201,6 +222,7 @@ def _kind(scene: str) -> str:
         "numpy-compute": "compute",
         "codec": "codec",
         "torch-ops": "torch",
+        "small-ops": "torch",
         "graph-layers": "graph",
         "pinned": "copy",
         "pipeline": "operator",
@@ -225,7 +247,7 @@ def skip_run(scene: str, reason: str, cpus: list[int], variant: str = "") -> dic
         "instructions": 0, "misses": 0, "refs": 0,
         "bytes_in": 0, "units_done": 0, "checksum": 0,
         "variant": variant,
-        "op_name": variant if scene == "torch-ops" else None,
+        "op_name": variant if scene in ("torch-ops", "small-ops") else None,
     }
 
 
@@ -974,24 +996,28 @@ def graph_scene_impl(torch, F, args, cpus: list[int], device) -> dict:
     return data
 
 
-def torch_scene(args, cpus: list[int], graph: bool) -> dict:
+def torch_scene(args, cpus: list[int], graph: bool, small: bool = False) -> dict:
+    scene_name = "graph-layers" if graph else ("small-ops" if small else "torch-ops")
+    shapes = SMALL_OP_SHAPES if small else OP_SHAPES
     data = base()
     data["label"] = args.label or socket.gethostname()
     try:
         import torch
         import torch.nn.functional as F
     except Exception as e:
-        data["runs"].append(skip_run("graph-layers" if graph else "torch-ops",
+        data["runs"].append(skip_run(scene_name,
                                      f"torch unavailable: {e}; install torch first", cpus))
         return data
 
-    backend = resolve_torch_backend(torch, args.backend or "cpu")
+    backend = "cpu" if small else resolve_torch_backend(torch, args.backend or "cpu")
     try:
-        device = make_torch_device(torch, backend, args.device)
+        device = make_torch_device(torch, backend, args.device if not small else -1)
         if device.type == "cpu":
-            torch.set_num_threads(max(1, len(cpus)))
+            # Small shapes are latency/Python-dispatch bound; avoid thread-pool
+            # fan-out dominating the measurement.
+            torch.set_num_threads(1 if small else max(1, len(cpus)))
     except Exception as e:
-        data["runs"].append(skip_run("graph-layers" if graph else "torch-ops",
+        data["runs"].append(skip_run(scene_name,
                                      f"cannot use torch device {backend}: {e}", cpus))
         return data
 
@@ -1094,7 +1120,7 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
     # cost, which made add:4M look slower than add:16M.
     warm_pairs = []
     for op in ops:
-        for spec in OP_SHAPES.get(op, [{"label": "default"}]):
+        for spec in shapes.get(op, [{"label": "default"}]):
             warm_pairs.append((op, spec))
             if len(warm_pairs) >= 2:
                 break
@@ -1112,7 +1138,7 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
             log(f"torch warmup {wop}:{wspec.get('label', 'default')} failed: {e}")
 
     for op in ops:
-        for spec in OP_SHAPES.get(op, [{"label": "default"}]):
+        for spec in shapes.get(op, [{"label": "default"}]):
             label = spec.get("label", "default")
             try:
                 fn, bytes_in = build(op, spec)
@@ -1197,11 +1223,14 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                 device_loop_us = statistics.median(device_samples) if device_samples else None
                 checksum = int(float(out.reshape(-1)[0].item()) * 1e6)
                 rec = make_run(
-                    "torch-ops", f"{op}:{label}", seconds, bytes_in * iters, iters,
+                    scene_name, f"{op}:{label}", seconds, bytes_in * iters, iters,
                     "ops", checksum, cpus, kind="torch", backend=backend,
                     op_name=op, dtype=args.dtype,
                     extra={"cpu_util": round(cpu_util(before, after), 3),
                            "device": backend, "shape": label,
+                           "measure_mode": "cpu_sync" if small else "device_dispatch",
+                           "cpu_mode": bool(small),
+                           "op_us": round(statistics.median(dispatch_samples), 3),
                            "host_dispatch_us": round(statistics.median(dispatch_samples), 3),
                            "host_dispatch_min_us": round(min(dispatch_samples), 3),
                            "host_dispatch_max_us": round(max(dispatch_samples), 3),
@@ -1234,7 +1263,7 @@ def torch_scene(args, cpus: list[int], graph: bool) -> dict:
                 rec["iters"] = iters
                 data["runs"].append(rec)
             except Exception as e:
-                data["runs"].append(skip_run("torch-ops", f"{op}:{label} failed: {e}", cpus, f"{op}:{label}"))
+                data["runs"].append(skip_run(scene_name, f"{op}:{label} failed: {e}", cpus, f"{op}:{label}"))
     return data
 
 
@@ -1273,7 +1302,7 @@ def check_deps() -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--scene", choices=["numpy-compute", "codec", "torch-ops", "graph-layers", "pinned", "pipeline"])
+    p.add_argument("--scene", choices=["numpy-compute", "codec", "torch-ops", "small-ops", "graph-layers", "pinned", "pipeline"])
     p.add_argument("--cpu-range", default="")
     p.add_argument("--cpu", type=int, default=None)
     p.add_argument("--cpu-count", type=int, default=None)
@@ -1322,6 +1351,8 @@ def main(argv=None) -> int:
         data = codec_scene(args, cpus)
     elif args.scene == "torch-ops":
         data = torch_scene(args, cpus, False)
+    elif args.scene == "small-ops":
+        data = torch_scene(args, cpus, False, small=True)
     elif args.scene == "graph-layers":
         data = torch_scene(args, cpus, True)
     elif args.scene == "pinned":

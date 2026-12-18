@@ -24,7 +24,8 @@
 | 设备 | `h2d` / `d2h` | `copy` | 多 size，必须 `--sizes` |
 | 设备 | `pinned` | `copy` | alloc / free / h2d / d2h |
 | 设备 | `pipeline` | `operator` | top20 每个算子的 H2D → kernel → D2H 完整往返 |
-| 设备 | `torch-ops` | `torch` | top20 设备内算子，带 dispatch/device/sync 分步 |
+| 设备 | `torch-ops` | `torch` | top20 设备内算子，带 dispatch/device/sync 分步；每算子 5 个 shape |
+| CPU | `small-ops` | `torch` | top20 小 shape CPU 延迟，强制 CPU、单线程；每算子 5 个 shape |
 | 图 | `graph-layers` | `graph` | transformer / cnn / mlp / attention |
 
 ## PPU 运行前环境
@@ -65,6 +66,10 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 # torch 单场景：带 dispatch/device/sync 分步
 ./run.sh run --scene torch-ops --backend npu --device 7 \
   --ops add,matmul --iters 3 --cpu-range 16-30 --out torch-steps.json
+
+# 小 shape CPU 场景：ARM/x86 都可以跑，不需要 NPU/PPU
+./run.sh run --scene small-ops --backend cpu \
+  --cpu-range 16 --iters 50 --repeats 3 --out small-ops.json
 
 # 完整往返：top20 每个算子的 H2D/kernel/D2H 分阶段
 ./run.sh run --scene pipeline --backend npu --device 7 \
@@ -115,7 +120,9 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | `mode` | pinned | alloc / free / copy |
 | `stages` | pipeline | 每个 top20 算子的 `h2d` / `kernel` / `d2h` us |
 | `graph_mode` | graph-layers | npu-graph / cuda-graph / eager-fallback |
-| `host_dispatch_us` | torch-ops | 每轮 N 次下发的轮内中位数，再多轮取中位数；min/max/mean/p95 见对应字段 |
+| `host_dispatch_us` | torch-ops / small-ops | 每轮 N 次下发的轮内中位数，再多轮取中位数；min/max/mean/p95 见对应字段 |
+| `measure_mode` / `cpu_mode` | small-ops | `cpu_sync` / true；small-ops 的 host_dispatch_us 包含 CPU 执行 |
+| `op_us` | small-ops | 同 host_dispatch_us，CPU 小 shape 延迟别名 |
 | `device_span_us` | torch-ops | 单次设备 event 跨度，接近 kernel 执行 |
 | `sync_us` | torch-ops | 单次 synchronize 等待 |
 | `e2e_us` | torch-ops | `host_dispatch_us + sync_us` |
@@ -157,7 +164,8 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | `--graph-block` / `--batch-size` / `--seq-len` / `--dim` / `--heads` | graph-layers 形状 |
 | `--mode` / `--host-mem` | pinned 动作与内存类型 |
 | `--native` | C 场景 `-march=native`；CPU 对比必须同开同关 |
-| `--quick` | all-v2 冒烟：C iters=2、codec 16M、link 到 32M、graph 只跑 mlp |
+| `--repeats N` | torch-ops/small-ops 测量轮数，默认 3；轮内中位数+轮间中位数 |
+| `--quick` | all-v2 冒烟：C iters=2、codec 16M、link 到 32M、graph 只跑 mlp、small-ops 10 iters |
 `--native` 要么两边都开，要么都不开。  
 插卡场景还要相同：`method`（真 Add / D2D 拷贝）、`host_mem`（pinned / pageable）、设备型号与驱动/SDK 版本。
 
