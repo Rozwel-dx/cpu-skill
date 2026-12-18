@@ -112,7 +112,7 @@ Scenes (--scene):
   --cpu N          单线程 C 场景绑定的逻辑核；-1 不绑；agent 里是 worker 起始核
   --cpu-range A-B  新 CPU/codec/numpy/torch 场景显式使用的 CPU 闭区间；agent 的 worker 数=区间大小
   --iters N        计时内循环轮数，不是重复实验次数；越大越稳、越久
-  --repeats N      torch-ops 独立测量轮数；结果取中位数，并记录 min/max
+  --repeats N      torch-ops/small-ops 独立测量轮数；结果取中位数，并记录 min/max
   --warmup N       计时前预热轮数，不计入 seconds
   --n --c --h --w  C 场景形状；dataloader/tokenize 里 n=文档数、h*w=每文档字节，preprocess 是 NCHW
   --native         用 -march=native 编译 C 场景；CPU 对比两边必须同开同关
