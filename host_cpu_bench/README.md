@@ -166,6 +166,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 | `--native` | C 场景 `-march=native`；CPU 对比必须同开同关 |
 | `--repeats N` | torch-ops/small-ops 测量轮数，默认 3；轮内中位数+轮间中位数 |
 | `--quick` | all-v2 冒烟：C iters=2、codec 16M、link 到 32M、graph 只跑 mlp、small-ops 10 iters |
+| `--skip-pinned-pipeline` | all-v2 跳过 pinned、pinned-pageable、pipeline |
 `--native` 要么两边都开，要么都不开。  
 插卡场景还要相同：`method`（真 Add / D2D 拷贝）、`host_mem`（pinned / pageable）、设备型号与驱动/SDK 版本。
 
