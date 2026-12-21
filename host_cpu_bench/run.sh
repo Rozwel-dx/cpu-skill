@@ -230,6 +230,9 @@ cmd_run() {
       --native) MARCH=native; EXTRA+=(--native); shift;;
       --allow-copy-fallback) EXTRA+=(--allow-copy-fallback); shift;;
       --out) OUT="$2"; EXTRA+=(--out "$2"); shift 2;;
+      --outdir|--out-dir)
+        echo "error: 'run' uses --out FILE; 'all-v2' uses --outdir DIR" >&2
+        exit 2;;
       --label) LABEL="$2"; EXTRA+=(--label "$2"); shift 2;;
       --busy-pct) BUSY_PCT="$2"; EXTRA+=(--busy-pct "$2"); shift 2;;
       --fail-if-busy) FAIL_IF_BUSY=1; EXTRA+=(--fail-if-busy); shift;;
