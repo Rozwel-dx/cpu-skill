@@ -459,7 +459,7 @@ cmd_run() {
 
 cmd_all_v2() {
   local BACKEND="auto" CPU_RANGE="0-31" AGENT_RANGE="" LINK_RANGE="0-3"
-  local ITERS="20" TORCH_REPEATS="3" OUTDIR="" DEVICE="-1" QUICK=0
+  local ITERS="20" TORCH_REPEATS="3" OUTDIR="" DEVICE="-1" QUICK=0 SKIP_PP=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --backend) BACKEND="$2"; shift 2;;
@@ -471,6 +471,7 @@ cmd_all_v2() {
       --outdir) OUTDIR="$2"; shift 2;;
       --device) DEVICE="$2"; shift 2;;
       --quick) QUICK=1; shift;;
+      --skip-pinned-pipeline) SKIP_PP=1; shift;;
       -h|--help)
         cat <<'EOF'
 all-v2: run the new scene set (no SPEC, no replaced legacy launch/dispatch/operator/graph-add/single-size h2d/d2h)
@@ -481,7 +482,7 @@ all-v2: run the new scene set (no SPEC, no replaced legacy launch/dispatch/opera
       --link-range 64-67 --outdir bench-ppu
 
 Options: --backend auto|ascend|npu|ppu  --cpu-range  --agent-range  --link-range
-         --iters N  --repeats N  --outdir DIR  --device N  --quick
+         --iters N  --repeats N  --outdir DIR  --device N  --quick  --skip-pinned-pipeline
 EOF
         exit 0;;
       *) echo "unknown all-v2 option: $1" >&2; exit 2;;
@@ -581,13 +582,15 @@ EOF
       --iters "$TORCH_ITERS" --cpu-range "$CPU_RANGE" --device "$DEVICE" --out "$OUTDIR/graph-$blk.json"
   done
 
-  # pinned and full pipeline
-  run_one pinned bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pinned \
-    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --device "$DEVICE" --out "$OUTDIR/pinned.json"
-  run_one pinned-pageable bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pageable \
-    --cpu-range "$CPU_RANGE" --sizes "$SIZES" --device "$DEVICE" --out "$OUTDIR/pinned-pageable.json"
-  run_one pipeline bash "$ROOT/run.sh" run --scene pipeline --backend "$PY_BACKEND" \
-    --cpu-range "$CPU_RANGE" --device "$DEVICE" --out "$OUTDIR/pipeline.json"
+  # pinned and full pipeline (optional; UNTRUSTED on ARM NPU sync)
+  if [[ "$SKIP_PP" != 1 ]]; then
+    run_one pinned bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pinned \
+      --cpu-range "$CPU_RANGE" --sizes "$SIZES" --device "$DEVICE" --out "$OUTDIR/pinned.json"
+    run_one pinned-pageable bash "$ROOT/run.sh" run --scene pinned --backend "$PY_BACKEND" --host-mem pageable \
+      --cpu-range "$CPU_RANGE" --sizes "$SIZES" --device "$DEVICE" --out "$OUTDIR/pinned-pageable.json"
+    run_one pipeline bash "$ROOT/run.sh" run --scene pipeline --backend "$PY_BACKEND" \
+      --cpu-range "$CPU_RANGE" --device "$DEVICE" --out "$OUTDIR/pipeline.json"
+  fi
 
   local SKIPPED=0
   if command -v python3 >/dev/null 2>&1; then
