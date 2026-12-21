@@ -1431,7 +1431,45 @@ static int xpu_open(int flavor, int id, char *err, size_t errn) {
 }
 
 static void *try_dl_acl(void) {
-    return try_dl_named("libascendcl.so");
+    void *h = try_dl_named("libascendcl.so");
+    if (h)
+        return h;
+    /* CANN installs vary (cann-25.x, custom ASCEND_HOME_PATH).  Fall back to
+     * version-independent globs when the environment was not sourced. */
+    const char *homes[] = {getenv("ASCEND_HOME_PATH"), "/usr/local/Ascend", NULL};
+    const char *rel[] = {
+        "aarch64-linux/lib64/libascendcl.so",
+        "aarch64-linux/lib/libascendcl.so",
+        "x86_64-linux/lib64/libascendcl.so",
+        "x86_64-linux/lib/libascendcl.so",
+        "lib64/libascendcl.so",
+        "lib/libascendcl.so",
+        NULL};
+    for (int i = 0; homes[i]; i++) {
+        if (!homes[i] || !homes[i][0])
+            continue;
+        for (int r = 0; rel[r]; r++) {
+            char pat[512];
+            if (!strcmp(homes[i], "/usr/local/Ascend"))
+                snprintf(pat, sizeof(pat), "/usr/local/Ascend/cann-*/%s", rel[r]);
+            else
+                snprintf(pat, sizeof(pat), "%s/%s", homes[i], rel[r]);
+            glob_t g;
+            if (glob(pat, 0, NULL, &g) != 0) {
+                globfree(&g);
+                continue;
+            }
+            for (size_t j = 0; j < g.gl_pathc; j++) {
+                h = dlopen(g.gl_pathv[j], RTLD_NOW | RTLD_GLOBAL);
+                if (h) {
+                    globfree(&g);
+                    return h;
+                }
+            }
+            globfree(&g);
+        }
+    }
+    return NULL;
 }
 
 static int ascend_bind_syms(void) {
