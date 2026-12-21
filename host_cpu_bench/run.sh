@@ -169,7 +169,7 @@ Examples（每个参数的影响见上方）:
 
   # torch 单场景：只跑 add/matmul，3 iters，带 dispatch/device/sync 分步
   ./run.sh run --scene torch-ops --backend npu --device 7 \
-    --ops add,matmul --iters 3 --cpu-range 16-30 --out torch-steps.json
+    --ops add,matmul --iters 3 --cpu-range 16 --out torch-steps.json
 
   # 完整往返：top20 每个算子的 H2D/kernel/D2H 分阶段
   ./run.sh run --scene pipeline --backend npu --device 7 \
@@ -574,12 +574,12 @@ EOF
 
   # real top-20 ops and graph blocks
   run_one torch-ops bash "$ROOT/run.sh" run --scene torch-ops --backend "$PY_BACKEND" \
-    --cpu-range "$CPU_RANGE" --iters "$TORCH_ITERS" --repeats "$TORCH_REPEATS" --device "$DEVICE" --out "$OUTDIR/torch-ops.json"
+    --cpu-range "$CPU_START" --iters "$TORCH_ITERS" --repeats "$TORCH_REPEATS" --device "$DEVICE" --out "$OUTDIR/torch-ops.json"
   local blk
   for blk in $GRAPH_BLOCKS; do
     run_one "graph-$blk" bash "$ROOT/run.sh" run --scene graph-layers --backend "$PY_BACKEND" \
       --graph-block "$blk" --batch-size 1 --seq-len 512 --dim 1024 --heads 8 \
-      --iters "$TORCH_ITERS" --cpu-range "$CPU_RANGE" --device "$DEVICE" --out "$OUTDIR/graph-$blk.json"
+      --iters "$TORCH_ITERS" --cpu-range "$CPU_START" --device "$DEVICE" --out "$OUTDIR/graph-$blk.json"
   done
 
   # pinned and full pipeline (optional; UNTRUSTED on ARM NPU sync)

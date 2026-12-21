@@ -1038,10 +1038,13 @@ def torch_scene(args, cpus: list[int], graph: bool, small: bool = False) -> dict
     backend = "cpu" if small else resolve_torch_backend(torch, args.backend or "cpu")
     try:
         device = make_torch_device(torch, backend, args.device if not small else -1)
-        if device.type == "cpu":
-            # Small shapes are latency/Python-dispatch bound; avoid thread-pool
-            # fan-out dominating the measurement.
-            torch.set_num_threads(1 if small else max(1, len(cpus)))
+        if small or not graph:
+            # torch-ops/small-ops are host dispatch / latency measurements:
+            # one CPU thread is intentional. Do not fan out just because the
+            # affinity range covers multiple logical CPUs.
+            torch.set_num_threads(1)
+        elif device.type == "cpu":
+            torch.set_num_threads(max(1, len(cpus)))
     except Exception as e:
         data["runs"].append(skip_run(scene_name,
                                      f"cannot use torch device {backend}: {e}", cpus))

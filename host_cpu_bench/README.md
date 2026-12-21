@@ -65,7 +65,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 
 # torch 单场景：带 dispatch/device/sync 分步
 ./run.sh run --scene torch-ops --backend npu --device 7 \
-  --ops add,matmul --iters 3 --cpu-range 16-30 --out torch-steps.json
+  --ops add,matmul --iters 3 --cpu-range 16 --out torch-steps.json
 
 # 小 shape CPU 场景：ARM/x86 都可以跑，不需要 NPU/PPU
 ./run.sh run --scene small-ops --backend cpu \
