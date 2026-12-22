@@ -115,8 +115,31 @@ PIPELINE_SHAPES = {
 }
 
 
+def _color_enabled(stream) -> bool:
+    # Explicit override wins even when a parent harness exports NO_COLOR=1.
+    if os.environ.get("HOST_CPU_BENCH_COLOR", "").lower() in ("1", "true", "yes", "on"):
+        return True
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("TERM", "") == "dumb":
+        return False
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def _paint(text: str, color: str, stream=None) -> str:
+    if not _color_enabled(stream or sys.stdout):
+        return text
+    return f"\033[{color}m{text}\033[0m"
+
+
 def log(msg: str) -> None:
-    print(f"[compute] {msg}", flush=True)
+    stream = sys.stderr if msg.startswith(("[WARN]", "[ERROR]")) else sys.stdout
+    line = f"[compute] {msg}"
+    if msg.startswith("[WARN]"):
+        line = _paint(line, "1;33", stream)
+    elif msg.startswith("[ERROR]"):
+        line = _paint(line, "1;31", stream)
+    print(line, file=stream, flush=True)
 
 
 def parse_cpu_range(text: str) -> list[int]:
@@ -1329,16 +1352,21 @@ def check_deps() -> int:
     missing_optional = []
     for name, ok, level, hint in checks:
         status = "OK" if ok else "MISSING"
-        print(f"  {status:7} {name:10s} [{level}]" + (f"  -> {hint}" if not ok else ""))
+        status_text = status
+        if not ok:
+            status_text = _paint(status, "1;31" if level == "required" else "1;33", sys.stdout)
+        print(f"  {status_text:7s} {name:10s} [{level}]" + (f"  -> {hint}" if not ok else ""))
         if not ok:
             if level == "required":
                 missing_required.append(name)
             else:
                 missing_optional.append(name)
     for name in missing_optional:
-        print(f"[WARN] missing optional dependency: {name}; related codec scene will be skipped")
+        line = f"[WARN] missing optional dependency: {name}; related codec scene will be skipped"
+        print(_paint(line, "1;33", sys.stdout), flush=True)
     for name in missing_required:
-        print(f"[ERROR] missing required dependency: {name}; required scenes cannot run", file=sys.stderr)
+        line = f"[ERROR] missing required dependency: {name}; required scenes cannot run"
+        print(_paint(line, "1;31", sys.stderr), file=sys.stderr, flush=True)
     return 1 if missing_required else 0
 
 

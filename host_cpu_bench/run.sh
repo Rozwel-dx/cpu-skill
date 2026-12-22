@@ -12,6 +12,14 @@ py() {
   fi
 }
 
+color_err() {
+  if [[ "${HOST_CPU_BENCH_COLOR:-}" =~ ^(1|true|yes|on)$ ]] || [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+    printf '\033[1;31m%s\033[0m\n' "$*" >&2
+  else
+    printf '%s\n' "$*" >&2
+  fi
+}
+
 source_cann() {
   local f
   for f in \
@@ -538,7 +546,7 @@ EOF
   source_cann
   echo "=== dependency preflight"
   if ! py compute_bench.py --check-deps; then
-    echo "ERROR: required dependencies missing; aborting all-v2" >&2
+    color_err "ERROR: required dependencies missing; aborting all-v2"
     exit 2
   fi
 

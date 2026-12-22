@@ -21,6 +21,19 @@
 #endif
 #endif
 
+
+static int hb_color_stderr(void) {
+    const char *force = getenv("HOST_CPU_BENCH_COLOR");
+    if (force && (!strcmp(force, "1") || !strcmp(force, "true") || !strcmp(force, "yes") || !strcmp(force, "on")))
+        return 1;
+    if (getenv("NO_COLOR"))
+        return 0;
+    const char *term = getenv("TERM");
+    if (term && !strcmp(term, "dumb"))
+        return 0;
+    return isatty(STDERR_FILENO);
+}
+
 static uint64_t nsec_of(clockid_t id) {
     struct timespec ts;
     clock_gettime(id, &ts);
@@ -477,11 +490,19 @@ int main(int argc, char **argv) {
     if (need_dev) {
         char derr[768];
         if (device_acquire(cfg.backend, cfg.device_id, derr, sizeof(derr)) != 0) {
-            fprintf(stderr, "[error] %s\n", derr[0] ? derr : "no idle NPU/GPU");
-            fprintf(stderr,
-                    "[error] h2d/d2h/launch/operator/dispatch not executed. "
-                    "Free a card (util<5%%, no compute process, used mem<10%% of capacity) "
-                    "or omit those scenes.\n");
+            if (hb_color_stderr()) {
+                fprintf(stderr, "\033[1;31m[error] %s\033[0m\n", derr[0] ? derr : "no idle NPU/GPU");
+                fprintf(stderr,
+                        "\033[1;31m[error]\033[0m h2d/d2h/launch/operator/dispatch not executed. "
+                        "Free a card (util<5%%, no compute process, used mem<10%% of capacity) "
+                        "or omit those scenes.\n");
+            } else {
+                fprintf(stderr, "[error] %s\n", derr[0] ? derr : "no idle NPU/GPU");
+                fprintf(stderr,
+                        "[error] h2d/d2h/launch/operator/dispatch not executed. "
+                        "Free a card (util<5%%, no compute process, used mem<10%% of capacity) "
+                        "or omit those scenes.\n");
+            }
             device_rc = 4;
         }
     }

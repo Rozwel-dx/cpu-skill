@@ -597,6 +597,8 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 ./run.sh deps
 ```
 
+终端为 TTY 时 `[WARN]` 显示黄色、`[ERROR]` 显示红色；可用 `HOST_CPU_BENCH_COLOR=1` 强制启用，`NO_COLOR=1` 禁用。
+
 缺少 `python3` / `numpy` / `torch` 属于**必需依赖**：打印 `[ERROR]`，`deps` 返回非 0，`all-v2` 预检失败并退出；缺少 `ffmpeg` / `zstd` / `gzip` / `tar` 属于**可选依赖**：打印 `[WARN]`，仅对应 codec skipped，其它场景继续。不会自动安装。
 
 | 场景 | 命令示例 | 说明 |
