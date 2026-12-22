@@ -535,6 +535,13 @@ EOF
     fi
   }
 
+  source_cann
+  echo "=== dependency preflight"
+  if ! py compute_bench.py --check-deps; then
+    echo "ERROR: required dependencies missing; aborting all-v2" >&2
+    exit 2
+  fi
+
   echo "all-v2 backend=$BACKEND C=$C_BACKEND py=$PY_BACKEND out=$OUTDIR"
   echo "cpu_range=$CPU_RANGE agent_range=$AGENT_RANGE link_range=$LINK_RANGE iters=$ITERS quick=$QUICK"
 

@@ -597,7 +597,7 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 ./run.sh deps
 ```
 
-缺少 `numpy` / `torch` / `ffmpeg` 时只提示安装，不自动安装。
+缺少 `python3` / `numpy` / `torch` 属于**必需依赖**：打印 `[ERROR]`，`deps` 返回非 0，`all-v2` 预检失败并退出；缺少 `ffmpeg` / `zstd` / `gzip` / `tar` 属于**可选依赖**：打印 `[WARN]`，仅对应 codec skipped，其它场景继续。不会自动安装。
 
 | 场景 | 命令示例 | 说明 |
 |---|---|---|

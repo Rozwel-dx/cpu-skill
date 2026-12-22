@@ -302,6 +302,7 @@ def numpy_scene(args, cpus: list[int]) -> dict:
     try:
         import numpy as np
     except Exception as e:
+        log(f"[ERROR] missing required dependency: numpy ({e})")
         data["runs"].append(skip_run("numpy-compute", f"numpy unavailable: {e}; pip install numpy", cpus))
         return data
 
@@ -446,6 +447,7 @@ def codec_archive(args, cpus: list[int], data: dict) -> None:
         need.append("tar")
     missing = [x for x in need if not shutil.which(x)]
     if missing:
+        log(f"[WARN] missing optional dependency: {', '.join(missing)}; codec {codec} skipped")
         data["runs"].append(skip_run(
             "codec", f"{codec}: missing {', '.join(missing)}; install it or use another codec",
             cpus, codec,
@@ -502,6 +504,7 @@ def codec_archive(args, cpus: list[int], data: dict) -> None:
 def codec_video(args, cpus: list[int], data: dict) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
+        log("[WARN] missing optional dependency: ffmpeg; codec video skipped")
         data["runs"].append(skip_run("codec", "ffmpeg not installed; install ffmpeg to run video codec", cpus, "video"))
         return
     seconds = max(1, int(args.video_seconds))
@@ -1031,6 +1034,7 @@ def torch_scene(args, cpus: list[int], graph: bool, small: bool = False) -> dict
         import torch
         import torch.nn.functional as F
     except Exception as e:
+        log(f"[ERROR] missing required dependency: torch ({e})")
         data["runs"].append(skip_run(scene_name,
                                      f"torch unavailable: {e}; install torch first", cpus))
         return data
@@ -1300,33 +1304,42 @@ def torch_scene(args, cpus: list[int], graph: bool, small: bool = False) -> dict
 # dependency check
 # ---------------------------------------------------------------------------
 def check_deps() -> int:
+    """Required dependencies abort the run; optional codec deps only warn."""
     checks = [
-        ("python3", shutil.which("python3") or sys.executable, ""),
-        ("numpy", None, "python3 -m pip install numpy"),
-        ("torch", None, "install the torch build for your backend (CUDA/NPU/PPU)"),
-        ("ffmpeg", shutil.which("ffmpeg"), "install ffmpeg"),
-        ("zstd", shutil.which("zstd"), "install zstd"),
-        ("gzip", shutil.which("gzip"), "install gzip"),
-        ("tar", shutil.which("tar"), "install tar"),
+        ("python3", shutil.which("python3") or sys.executable, "required", ""),
+        ("numpy", None, "required", "python3 -m pip install numpy"),
+        ("torch", None, "required", "install the torch build for your backend (CUDA/NPU/PPU)"),
+        ("ffmpeg", shutil.which("ffmpeg"), "optional", "install ffmpeg (codec-video only)"),
+        ("zstd", shutil.which("zstd"), "optional", "install zstd (codec-zstd/tar.zst only)"),
+        ("gzip", shutil.which("gzip"), "optional", "install gzip (codec-gzip/tar.gz only)"),
+        ("tar", shutil.which("tar"), "optional", "install tar (codec-tar.* only)"),
     ]
     try:
         import numpy  # noqa: F401
-        checks[1] = ("numpy", True, "")
+        checks[1] = ("numpy", True, "required", "")
     except Exception:
         pass
     try:
         import torch  # noqa: F401
-        checks[2] = ("torch", True, "")
+        checks[2] = ("torch", True, "required", "")
     except Exception:
         pass
     print("dependency status:")
-    missing = []
-    for name, ok, hint in checks:
+    missing_required = []
+    missing_optional = []
+    for name, ok, level, hint in checks:
         status = "OK" if ok else "MISSING"
-        print(f"  {status:7} {name}" + (f"  -> {hint}" if not ok else ""))
+        print(f"  {status:7} {name:10s} [{level}]" + (f"  -> {hint}" if not ok else ""))
         if not ok:
-            missing.append(name)
-    return 0 if not missing else 1
+            if level == "required":
+                missing_required.append(name)
+            else:
+                missing_optional.append(name)
+    for name in missing_optional:
+        print(f"[WARN] missing optional dependency: {name}; related codec scene will be skipped")
+    for name in missing_required:
+        print(f"[ERROR] missing required dependency: {name}; required scenes cannot run", file=sys.stderr)
+    return 1 if missing_required else 0
 
 
 def main(argv=None) -> int:
