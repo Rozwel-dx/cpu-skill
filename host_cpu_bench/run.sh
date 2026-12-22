@@ -124,7 +124,7 @@ Scenes (--scene):
   --warmup N       计时前预热轮数，不计入 seconds
   --n --c --h --w  C 场景形状；dataloader/tokenize 里 n=文档数、h*w=每文档字节，preprocess 是 NCHW
   --native         用 -march=native 编译 C 场景；CPU 对比两边必须同开同关
-  --sizes LIST     h2d/d2h/pinned 的数据量列表，如 1K,32K,512K,32M,512M
+  --sizes LIST     h2d/d2h/pinned 的数据量列表，如 1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M
   --codec NAME     codec：base64 | gzip | zstd | tar.gz | tar.zst | video
   --size SIZE      codec 数据量，如 128M；影响耗时和带宽，不同 size 不能混比
   --ops LIST       numpy-compute / torch-ops 的算子，如 matmul,add,softmax
@@ -185,7 +185,7 @@ Examples（每个参数的影响见上方）:
 
   # 多 size 拷贝：必须给 --sizes；不同 size 分开记，不能平均
   ./run.sh run --scene h2d --backend ascend --device 7 \
-    --sizes 1K,32K,512K,32M,512M --cpu-range 0-3 --out h2d-sizes.json
+    --sizes 1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M --cpu-range 0-3 --out h2d-sizes.json
 
   # SPEC：test 只验证；train 的 ratio 为 --；ref 才是可比分
   ./run.sh run --scene speccpu --spec-root /path/cpu2017 \
@@ -275,7 +275,7 @@ cmd_run() {
   # h2d/d2h 只保留多 size 包装器；单 size 入口已移除
   if [[ "$SCENE" == "h2d" || "$SCENE" == "d2h" ]]; then
     if [[ -z "$SIZES" ]]; then
-      echo "error: --scene $SCENE 需要 --sizes（例如 1K,32K,512K,32M,512M）" >&2
+      echo "error: --scene $SCENE 需要 --sizes（例如 1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M）" >&2
       exit 2
     fi
   fi
@@ -328,7 +328,7 @@ cmd_run() {
       [[ -n "$CSIZE" ]] && P_ARGS+=(--size "$CSIZE")
       [[ -n "$COPS" ]] && P_ARGS+=(--ops "$COPS")
       [[ -n "$GRAPH_BLOCK" ]] && P_ARGS+=(--graph-block "$GRAPH_BLOCK")
-      [[ -z "$SIZES" ]] && SIZES="1K,32K,512K,32M,512M"
+      [[ -z "$SIZES" ]] && SIZES="1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M"
       P_ARGS+=(--sizes "$SIZES" --mode "$MODE" --repeats "$TORCH_REPEATS")
       P_ARGS+=(--op "$OP" --host-mem "$HOST_MEM")
       P_ARGS+=(--video-size "$VIDEO_SIZE" --video-seconds "$VIDEO_SECONDS"
@@ -520,7 +520,7 @@ EOF
     C_BACKEND="$BACKEND"; PY_BACKEND="cpu"
   fi
 
-  local SIZES="1K,32K,512K,32M,512M" CODEC_SIZE="128M"
+  local SIZES="1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M" CODEC_SIZE="128M"
   local TORCH_ITERS="3" NUMPY_ITERS="3" NUMPY_MATRIX="2048" NUMPY_ELEMS="16777216"
   local GRAPH_BLOCKS="transformer cnn mlp attention"
   if [[ "$QUICK" == 1 ]]; then

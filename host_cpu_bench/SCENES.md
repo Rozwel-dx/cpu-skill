@@ -403,7 +403,7 @@ sum / mean / max
 ### 参数
 
 ```bash
---sizes 1K,32K,512K,32M,512M
+--sizes 1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M
 --backend ascend|ppu
 --device N
 --cpu-range A-B
@@ -548,7 +548,7 @@ Host → Device → Host
 
 ### 做了什么
 
-top20 算子、每个 5 个典型 shape（共 100 个 op/shape），**只在设备上执行**：
+top20 算子、每个 6 个典型 shape（共 120 个 op/shape），**只在设备上执行**：
 
 ```text
 输入已经在 device
@@ -591,7 +591,7 @@ top20 算子、每个 5 个典型 shape（共 100 个 op/shape），**只在设�
 
 ### 11.1 small-ops（CPU 小 shape 场景）
 
-top20 算子、每个 5 个小 shape（共 100 个 op/shape），**强制 CPU 单线程**，用于观察 Python/torch 调用和小 tensor 的 host 侧延迟。
+top20 算子、每个 6 个小 shape（共 120 个 op/shape），**强制 CPU 单线程**，用于观察 Python/torch 调用和小 tensor 的 host 侧延迟。
 
 ```bash
 ./run.sh run --scene small-ops --backend cpu --cpu-range 16 --iters 50 --repeats 3 --out small-ops.json

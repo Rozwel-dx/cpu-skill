@@ -44,7 +44,7 @@ def default_iters(nbytes: int) -> int:
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--scene", choices=["h2d", "d2h"], required=True)
-    p.add_argument("--sizes", default="1K,32K,512K,32M,512M")
+    p.add_argument("--sizes", default="1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M")
     p.add_argument("--iters", type=int, default=0, help="0 = adaptive per size")
     p.add_argument("--backend", default="auto")
     p.add_argument("--device", type=int, default=-1)

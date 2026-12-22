@@ -89,6 +89,37 @@ SMALL_OP_SHAPES = {
 }
 
 
+# Sixth shape per op: one extra realistic point while keeping runtime bounded.
+for _op in ("add", "mul", "relu", "gelu", "sigmoid", "tanh", "dropout"):
+    OP_SHAPES[_op].append({"elems": 2 * 1024 * 1024, "label": "2M"})
+OP_SHAPES["matmul"].append({"n": 3072, "label": "3072"})
+for _op in ("softmax", "layer_norm"):
+    OP_SHAPES[_op].append({"batch": 16, "dim": 4096, "label": "16x4096"})
+OP_SHAPES["batch_norm"].append({"batch": 4, "ch": 64, "hw": 56, "label": "4x64x56x56"})
+OP_SHAPES["conv2d"].append({"batch": 1, "in_ch": 128, "hw": 56, "out_ch": 128, "label": "1x128x56x56->128"})
+for _op in ("max_pool2d", "avg_pool2d"):
+    OP_SHAPES[_op].append({"batch": 2, "ch": 64, "hw": 112, "label": "2x64x112x112"})
+OP_SHAPES["embedding"].append({"seq": 16, "dim": 2048, "label": "16x2048"})
+for _op in ("cat", "transpose", "reshape"):
+    OP_SHAPES[_op].append({"dim": 3072, "label": "3072"})
+OP_SHAPES["index_select"].append({"rows": 250000, "cols": 128, "label": "250k x 128"})
+OP_SHAPES["scaled_dot_product_attention"].append({"batch": 2, "heads": 8, "seq": 256, "dim": 64, "label": "2x8x256x64"})
+
+for _op in ("add", "mul", "relu", "gelu", "sigmoid", "tanh", "dropout"):
+    SMALL_OP_SHAPES[_op].append({"elems": 524288, "label": "512K"})
+SMALL_OP_SHAPES["matmul"].append({"n": 768, "label": "768"})
+for _op in ("softmax", "layer_norm"):
+    SMALL_OP_SHAPES[_op].append({"batch": 8, "dim": 4096, "label": "8x4096"})
+SMALL_OP_SHAPES["batch_norm"].append({"batch": 8, "ch": 32, "hw": 56, "label": "8x32x56x56"})
+SMALL_OP_SHAPES["conv2d"].append({"batch": 1, "in_ch": 32, "hw": 56, "out_ch": 64, "label": "1x32x56x56->64"})
+for _op in ("max_pool2d", "avg_pool2d"):
+    SMALL_OP_SHAPES[_op].append({"batch": 2, "ch": 64, "hw": 32, "label": "2x64x32x32"})
+SMALL_OP_SHAPES["embedding"].append({"seq": 8, "dim": 1024, "label": "8x1024"})
+for _op in ("cat", "transpose", "reshape"):
+    SMALL_OP_SHAPES[_op].append({"dim": 768, "label": "768"})
+SMALL_OP_SHAPES["index_select"].append({"rows": 32768, "cols": 128, "label": "32768x128"})
+SMALL_OP_SHAPES["scaled_dot_product_attention"].append({"batch": 1, "heads": 8, "seq": 32, "dim": 64, "label": "1x8x32x64"})
+
 # Keep the H2D/kernel/D2H pipeline at its original two shapes per op: the
 # expanded five-shape matrix is for torch-ops / small-ops only.
 PIPELINE_SHAPES = {
@@ -1383,7 +1414,7 @@ def main(argv=None) -> int:
                    help="torch-ops: independent measurement rounds; report median/min/max")
     p.add_argument("--size", default="64M")
     p.add_argument("--codec", default="base64")
-    p.add_argument("--sizes", default="1K,32K,512K,32M,512M")
+    p.add_argument("--sizes", default="1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M")
     p.add_argument("--mode", default="both")
     p.add_argument("--host-mem", choices=["pinned", "pageable"], default="pinned")
     p.add_argument("--op", default="")

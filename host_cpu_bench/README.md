@@ -24,8 +24,8 @@
 | 设备 | `h2d` / `d2h` | `copy` | 多 size，必须 `--sizes` |
 | 设备 | `pinned` | `copy` | alloc / free / h2d / d2h |
 | 设备 | `pipeline` | `operator` | top20 每个算子的 H2D → kernel → D2H 完整往返 |
-| 设备 | `torch-ops` | `torch` | top20 设备内算子，带 dispatch/device/sync 分步；每算子 5 个 shape |
-| CPU | `small-ops` | `torch` | top20 小 shape CPU 延迟，强制 CPU、单线程；每算子 5 个 shape |
+| 设备 | `torch-ops` | `torch` | top20 设备内算子，带 dispatch/device/sync 分步；每算子 6 个 shape |
+| CPU | `small-ops` | `torch` | top20 小 shape CPU 延迟，强制 CPU、单线程；每算子 6 个 shape |
 | 图 | `graph-layers` | `graph` | transformer / cnn / mlp / attention |
 
 ## PPU 运行前环境
@@ -77,7 +77,7 @@ CUDA_VISIBLE_DEVICES=2 ./run.sh all-v2 --backend ppu --device 0 \
 
 # 多 size 拷贝：必须给 --sizes
 ./run.sh run --scene h2d --backend ascend --device 7 \
-  --sizes 1K,32K,512K,32M,512M --cpu-range 0-3 --out h2d-sizes.json
+  --sizes 1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M --cpu-range 0-3 --out h2d-sizes.json
 
 ./run.sh report bench-arm --pack bench-arm-report.tar.gz
 ./run.sh report ../../w24-spec.json --pack w24-spec-pack.tar.gz
@@ -607,9 +607,9 @@ H2D/D2H/launch/operator/dispatch 按 `backend=auto|ascend|cuda|ppu` 调真实拷
 | codec | `./run.sh run --scene codec --codec base64 --size 64M --cpu-range 64-67 --out c.json` | base64 / gzip / zstd / tar.gz / tar.zst / video |
 | torch-ops | `./run.sh run --scene torch-ops --backend npu --cpu-range 64-95 --out ops.json` | top20 算子，每个算子 2 个典型 shape |
 | graph-layers | `./run.sh run --scene graph-layers --backend npu --graph-block transformer --out g.json` | transformer / cnn / mlp / attention 的不重复层 replay |
-| pinned | `./run.sh run --scene pinned --backend npu --sizes 1K,32K,512K,32M,512M --out p.json` | pinned 分配/释放/H2D/D2H |
+| pinned | `./run.sh run --scene pinned --backend npu --sizes 1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M --out p.json` | pinned 分配/释放/H2D/D2H |
 | pipeline | `./run.sh run --scene pipeline --backend npu --op add --size 32M --out p.json` | H2D → kernel → D2H 分阶段耗时 |
-| h2d/d2h | `./run.sh run --scene h2d --sizes 1K,32K,512K,32M,512M --out link.json` | 多数据量 Host↔Device 链路 |
+| h2d/d2h | `./run.sh run --scene h2d --sizes 1K,4K,16K,64K,256K,1M,4M,16M,32M,64M,128M,256M,512M --out link.json` | 多数据量 Host↔Device 链路 |
 
 一键跑新场景（不含 SPEC；不再跑被平替的 single-size h2d/d2h、launch、dispatch、operator-add、graph-add）：
 
